@@ -159,6 +159,32 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Errorf("GET /health body = %q, want status ok", string(body))
 	}
 
+	// 1b. Public SVG icon endpoints return 200 image/svg+xml without auth.
+	for _, iconPath := range []string{
+		"/favicon.svg",
+		"/static/icons/site.svg",
+		"/static/icons/admin.svg",
+		"/static/icons/user.svg",
+		"/static/icons/device-laptop.svg",
+		"/static/icons/device-smartphone.svg",
+		"/static/icons/device-chip.svg",
+		"/static/icons/device-gear.svg",
+	} {
+		iconCode, iconHdr, _, iconBody := doHTTP(t, client, http.MethodGet, baseURL1+iconPath, "", "", "", nil)
+		if iconCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", iconPath, iconCode)
+		}
+		if ct := iconHdr.Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+			t.Errorf("GET %s Content-Type = %q, want image/svg+xml", iconPath, ct)
+		}
+		if nosniff := iconHdr.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", iconPath, nosniff)
+		}
+		if !strings.Contains(string(iconBody), "<svg") {
+			t.Errorf("GET %s body does not contain <svg", iconPath)
+		}
+	}
+
 	// 2. Unauthenticated GET / -> 303 /login; unauthenticated GET /api/v1/resources -> 401
 	code, hdr, _, _ := doHTTP(t, client, http.MethodGet, baseURL1+"/", "", "", "", nil)
 	if code != http.StatusSeeOther || hdr.Get("Location") != "/login" {
@@ -173,10 +199,10 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	adminTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.Admin.Username, cfg.Auth.Admin.Password)
 	userTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.User.Username, cfg.Auth.User.Password)
 
-	// 4. Admin creates resource using Bearer JWT -> 201
+	// 4. Admin creates resource with explicit "icon":"laptop" using Bearer JWT -> 201
 	code, _, _, body = doHTTP(
 		t, client, http.MethodPost, baseURL1+"/api/v1/resources",
-		"application/json", `{"name":"Rack Server 1","description":"Persistent e2e runner"}`,
+		"application/json", `{"name":"Rack Server 1","description":"Persistent e2e runner","icon":"laptop"}`,
 		adminTokens.AccessToken, nil,
 	)
 	if code != http.StatusCreated {
@@ -186,7 +212,7 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	if err := json.Unmarshal(body, &created); err != nil {
 		t.Fatalf("unmarshal created resource: %v", err)
 	}
-	if created.ID <= 0 || created.Name != "Rack Server 1" {
+	if created.ID <= 0 || created.Name != "Rack Server 1" || created.Icon != model.IconLaptop {
 		t.Fatalf("unexpected created resource: %+v", created)
 	}
 
@@ -215,14 +241,24 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	baseURL2, stop2 := startTestServer(t, cfg)
 	defer stop2()
 
-	// Health check on restarted instance
+	// Health check and public login page icons on restarted instance
 	code, _, _, _ = doHTTP(t, client, http.MethodGet, baseURL2+"/health", "", "", "", nil)
 	if code != http.StatusOK {
 		t.Fatalf("restarted GET /health status = %d, want 200", code)
 	}
+	code, _, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/login", "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("restarted GET /login status = %d, want 200", code)
+	}
+	loginHTML := string(body)
+	for _, want := range []string{`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`, `src="/static/icons/site.svg"`} {
+		if !strings.Contains(loginHTML, want) {
+			t.Errorf("restarted GET /login missing %q", want)
+		}
+	}
 
 	// 7. Stateless JWT minted by Instance 1 STILL works across restart on Instance 2,
-	// and persisted resource + booking are returned verbatim!
+	// and persisted resource + icon + booking are returned verbatim!
 	code, _, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/api/v1/resources", "", "", userTokens.AccessToken, nil)
 	if code != http.StatusOK {
 		t.Fatalf("restarted GET /api/v1/resources with pre-restart JWT status = %d, want 200 (body=%q)", code, string(body))
@@ -235,8 +271,8 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("persisted list len = %d, want 1", len(persisted))
 	}
 	got := persisted[0]
-	if got.ID != created.ID || got.Name != "Rack Server 1" || got.Description != "Persistent e2e runner" {
-		t.Errorf("persisted metadata mismatch: got %+v", got)
+	if got.ID != created.ID || got.Name != "Rack Server 1" || got.Description != "Persistent e2e runner" || got.Icon != model.IconLaptop {
+		t.Errorf("persisted metadata/icon mismatch: got %+v", got)
 	}
 	if got.State != model.StateBooked || got.Booking == nil {
 		t.Fatalf("persisted resource lost booking state: %+v", got)
@@ -248,7 +284,7 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	}
 
 	// 8. Admin signs in via HTML Web UI POST /login on Instance 2, receives HttpOnly JWT cookies,
-	// and views dashboard with persisted booking, Force Release, and Log off button.
+	// and views dashboard with persisted booking, icons, Force Release, and Log off button.
 	loginForm := url.Values{
 		"username": {cfg.Auth.Admin.Username},
 		"password": {cfg.Auth.Admin.Password},
@@ -272,10 +308,54 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Errorf("GET / Content-Type = %q, want text/html", ct)
 	}
 	html := string(body)
-	for _, want := range []string{"Resource Manager", "Rack Server 1", "Force Release", "Log off", `action="/ui/logout"`} {
+	for _, want := range []string{
+		"Resource Manager",
+		"Rack Server 1",
+		"Force Release",
+		"Log off",
+		`action="/ui/logout"`,
+		`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`,
+		`src="/static/icons/site.svg"`,
+		`src="/static/icons/admin.svg"`,
+		`src="/static/icons/device-laptop.svg"`,
+		`<input type="radio" name="icon" value="laptop" checked>`,
+	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("restarted admin HTML dashboard missing %q", want)
 		}
+	}
+	if strings.Contains(html, `src="/static/icons/user.svg"`) {
+		t.Error("restarted admin HTML dashboard must not render user.svg")
+	}
+
+	// Verify user HTML dashboard also renders user.svg + persisted device-laptop.svg over real TCP.
+	userLoginForm := url.Values{
+		"username": {cfg.Auth.User.Username},
+		"password": {cfg.Auth.User.Password},
+	}.Encode()
+	code, hdr, userCookies, _ := doHTTP(
+		t, client, http.MethodPost, baseURL2+"/login",
+		"application/x-www-form-urlencoded", userLoginForm, "", nil,
+	)
+	if code != http.StatusSeeOther || hdr.Get("Location") != "/" {
+		t.Fatalf("user POST /login status=%d location=%q, want 303 /", code, hdr.Get("Location"))
+	}
+	code, _, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/", "", "", "", userCookies)
+	if code != http.StatusOK {
+		t.Fatalf("restarted user GET / status = %d, want 200", code)
+	}
+	userHTML := string(body)
+	for _, want := range []string{
+		`src="/static/icons/site.svg"`,
+		`src="/static/icons/user.svg"`,
+		`src="/static/icons/device-laptop.svg"`,
+	} {
+		if !strings.Contains(userHTML, want) {
+			t.Errorf("restarted user HTML dashboard missing %q", want)
+		}
+	}
+	if strings.Contains(userHTML, `src="/static/icons/admin.svg"`) {
+		t.Error("restarted user HTML dashboard must not render admin.svg")
 	}
 
 	// 9. Admin logs off via POST /ui/logout -> clears both JWT cookies & redirects 303 /login?msg=Signed+out.
