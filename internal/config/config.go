@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"resource-manager/internal/duration"
 )
 
 const (
@@ -14,18 +17,64 @@ const (
 	DefaultConfigPath = "./config.toml"
 	// ConfigEnvVar is the environment variable consulted when no -config flag is supplied.
 	ConfigEnvVar = "RM_CONFIG"
+
+	// MinJWTSecretLen enforces a minimum signing secret length for HS256 JWTs.
+	MinJWTSecretLen = 32
+	// DefaultAccessTTL is the default and maximum allowed auth (access) token lifetime.
+	DefaultAccessTTL = 15 * time.Minute
+	// MaxAccessTTL is the hard ceiling for auth (access) token lifetime.
+	MaxAccessTTL = 15 * time.Minute
+	// DefaultRefreshTTL is the default and maximum allowed renew (refresh) token lifetime.
+	DefaultRefreshTTL = 2 * time.Hour
+	// MaxRefreshTTL is the hard ceiling for renew (refresh) token lifetime.
+	MaxRefreshTTL = 2 * time.Hour
 )
 
-// Credentials holds a username/password pair for HTTP Basic Auth.
+// Credentials holds a username/password pair for authenticating a role account.
 type Credentials struct {
 	Username string `toml:"username"`
 	Password string `toml:"password"`
 }
 
-// AuthConfig holds the two distinct role-scoped Basic Auth accounts.
+// AuthConfig holds the JWT signing configuration and the two distinct role accounts.
 type AuthConfig struct {
-	Admin Credentials `toml:"admin"`
-	User  Credentials `toml:"user"`
+	JWTSecret  string      `toml:"jwt_secret"`
+	AccessTTL  string      `toml:"access_ttl"`
+	RefreshTTL string      `toml:"refresh_ttl"`
+	Admin      Credentials `toml:"admin"`
+	User       Credentials `toml:"user"`
+}
+
+// AccessTokenTTL parses and validates the access token lifetime (default 15m, max 15m).
+func (a AuthConfig) AccessTokenTTL() (time.Duration, error) {
+	raw := strings.TrimSpace(a.AccessTTL)
+	if raw == "" {
+		return DefaultAccessTTL, nil
+	}
+	d, err := duration.Parse(raw)
+	if err != nil {
+		return 0, fmt.Errorf("auth.access_ttl: %w", err)
+	}
+	if d > MaxAccessTTL {
+		return 0, fmt.Errorf("auth.access_ttl must not exceed %s", MaxAccessTTL)
+	}
+	return d, nil
+}
+
+// RefreshTokenTTL parses and validates the refresh token lifetime (default 2h, max 2h).
+func (a AuthConfig) RefreshTokenTTL() (time.Duration, error) {
+	raw := strings.TrimSpace(a.RefreshTTL)
+	if raw == "" {
+		return DefaultRefreshTTL, nil
+	}
+	d, err := duration.Parse(raw)
+	if err != nil {
+		return 0, fmt.Errorf("auth.refresh_ttl: %w", err)
+	}
+	if d > MaxRefreshTTL {
+		return 0, fmt.Errorf("auth.refresh_ttl must not exceed %s", MaxRefreshTTL)
+	}
+	return d, nil
 }
 
 // Config holds the runtime configuration loaded from config.toml.
@@ -72,6 +121,14 @@ func Load(path string) (Config, error) {
 
 	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
 	cfg.DBPath = strings.TrimSpace(cfg.DBPath)
+	cfg.Auth.AccessTTL = strings.TrimSpace(cfg.Auth.AccessTTL)
+	cfg.Auth.RefreshTTL = strings.TrimSpace(cfg.Auth.RefreshTTL)
+	if cfg.Auth.AccessTTL == "" {
+		cfg.Auth.AccessTTL = "15m"
+	}
+	if cfg.Auth.RefreshTTL == "" {
+		cfg.Auth.RefreshTTL = "2h"
+	}
 	cfg.Auth.Admin.Username = strings.TrimSpace(cfg.Auth.Admin.Username)
 	cfg.Auth.User.Username = strings.TrimSpace(cfg.Auth.User.Username)
 
@@ -82,13 +139,30 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate checks that all required fields are present and usernames do not collide.
+// Validate checks that all required fields are present, JWT bounds hold, and usernames do not collide.
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr must not be empty")
 	}
 	if strings.TrimSpace(c.DBPath) == "" {
 		return errors.New("db_path must not be empty")
+	}
+	if strings.TrimSpace(c.Auth.JWTSecret) == "" {
+		return errors.New("auth.jwt_secret must not be empty")
+	}
+	if len(c.Auth.JWTSecret) < MinJWTSecretLen {
+		return fmt.Errorf("auth.jwt_secret must be at least %d characters", MinJWTSecretLen)
+	}
+	accessTTL, err := c.Auth.AccessTokenTTL()
+	if err != nil {
+		return err
+	}
+	refreshTTL, err := c.Auth.RefreshTokenTTL()
+	if err != nil {
+		return err
+	}
+	if refreshTTL < accessTTL {
+		return errors.New("auth.refresh_ttl must be greater than or equal to auth.access_ttl")
 	}
 	if strings.TrimSpace(c.Auth.Admin.Username) == "" {
 		return errors.New("auth.admin.username must not be empty")

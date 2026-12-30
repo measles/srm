@@ -22,13 +22,16 @@ func init() {
 	gin.SetMode(gin.TestMode)
 }
 
+const testServerJWTSecret = "e2e-test-jwt-secret-at-least-32-bytes-long!"
+
 func testServerConfig(dbPath string) config.Config {
 	return config.Config{
 		ListenAddr: "127.0.0.1:0",
 		DBPath:     dbPath,
 		Auth: config.AuthConfig{
-			Admin: config.Credentials{Username: "admin", Password: "admin-e2e-password"},
-			User:  config.Credentials{Username: "user", Password: "user-e2e-password"},
+			JWTSecret: testServerJWTSecret,
+			Admin:     config.Credentials{Username: "admin", Password: "admin-e2e-password"},
+			User:      config.Credentials{Username: "user", Password: "user-e2e-password"},
 		},
 	}
 }
@@ -230,6 +233,7 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 
 func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 	validDB := filepath.Join(t.TempDir(), "test.db")
+	const shortSecret = "SHORT-E2E-JWT-SECRET-31-BYTES!!"
 
 	cases := []struct {
 		name string
@@ -241,8 +245,9 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 				ListenAddr: "",
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
-					Admin: config.Credentials{Username: "admin", Password: "p1"},
-					User:  config.Credentials{Username: "user", Password: "p2"},
+					JWTSecret: testServerJWTSecret,
+					Admin:     config.Credentials{Username: "admin", Password: "p1"},
+					User:      config.Credentials{Username: "user", Password: "p2"},
 				},
 			},
 		},
@@ -255,13 +260,26 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 			},
 		},
 		{
+			name: "short jwt_secret",
+			cfg: config.Config{
+				ListenAddr: "127.0.0.1:0",
+				DBPath:     validDB,
+				Auth: config.AuthConfig{
+					JWTSecret: shortSecret,
+					Admin:     config.Credentials{Username: "admin", Password: "p1"},
+					User:      config.Credentials{Username: "user", Password: "p2"},
+				},
+			},
+		},
+		{
 			name: "colliding usernames",
 			cfg: config.Config{
 				ListenAddr: "127.0.0.1:0",
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
-					Admin: config.Credentials{Username: "same", Password: "p1"},
-					User:  config.Credentials{Username: "same", Password: "p2"},
+					JWTSecret: testServerJWTSecret,
+					Admin:     config.Credentials{Username: "same", Password: "p1"},
+					User:      config.Credentials{Username: "same", Password: "p2"},
 				},
 			},
 		},
@@ -271,8 +289,9 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 				ListenAddr: "127.0.0.1:99999",
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
-					Admin: config.Credentials{Username: "admin", Password: "p1"},
-					User:  config.Credentials{Username: "user", Password: "p2"},
+					JWTSecret: testServerJWTSecret,
+					Admin:     config.Credentials{Username: "admin", Password: "p1"},
+					User:      config.Credentials{Username: "user", Password: "p2"},
 				},
 			},
 		},
@@ -287,9 +306,11 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("run(%s) expected error, got nil", tc.name)
 			}
-			// Verify no plaintext password leaked in error string.
-			if strings.Contains(err.Error(), "p1") || strings.Contains(err.Error(), "p2") {
-				t.Errorf("error leaked credential: %q", err.Error())
+			// Verify no plaintext password or jwt_secret leaked in error string.
+			for _, secret := range []string{"p1", "p2", testServerJWTSecret, shortSecret} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error leaked sensitive secret %q: %q", secret, err.Error())
+				}
 			}
 		})
 	}

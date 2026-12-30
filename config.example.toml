@@ -1,6 +1,11 @@
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 
+[auth]
+jwt_secret = "change-me-use-a-long-random-secret-at-least-32-chars"
+access_ttl = "15m"
+refresh_ttl = "2h"
+
 [auth.admin]
 username = "admin"
 password = "change-me-admin"
