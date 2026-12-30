@@ -1,3 +1,19 @@
+// Simple Resource Manager
+// Copyright (C) 2026  Andrej Zacharevicz
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 package handler
 
 import (
@@ -279,10 +295,11 @@ func TestStaticIconsPublicAccessAndSpecifications(t *testing.T) {
 	})
 }
 
-func TestStaticIconsSecurityNoScriptsOrExternalURLs(t *testing.T) {
-	env := newTestEnv(t)
-
-	const allowedSVGNS = "http://www.w3.org/2000/svg"
+func validateSVGSecurity(name string, data []byte) []string {
+	const (
+		allowedSVGNS      = "http://www.w3.org/2000/svg"
+		allowedLicenseURL = "https://www.gnu.org/licenses/"
+	)
 	forbiddenTags := map[string]bool{
 		"script":        true,
 		"foreignobject": true,
@@ -295,6 +312,113 @@ func TestStaticIconsSecurityNoScriptsOrExternalURLs(t *testing.T) {
 	}
 	urlPattern := regexp.MustCompile(`(?i)(https?://[^\s"'<>]+|javascript:|data:|//[^\s"'<>]+)`)
 
+	var errs []string
+	raw := string(data)
+	if strings.Contains(strings.ToLower(raw), "<script") {
+		errs = append(errs, name+": contains <script tag")
+	}
+
+	// Defense-in-depth raw scan: only the SVG XML namespace and the GPLv3 license URL
+	// may appear anywhere in the raw SVG bytes; strict token-level placement is enforced below.
+	rawSVGNSCount := 0
+	rawLicenseURLCount := 0
+	for _, match := range urlPattern.FindAllString(raw, -1) {
+		switch match {
+		case allowedSVGNS:
+			rawSVGNSCount++
+		case allowedLicenseURL:
+			rawLicenseURLCount++
+		default:
+			errs = append(errs, name+": disallowed URL or scheme "+match+" found in SVG")
+		}
+	}
+
+	// Walk every XML token to catch forbidden elements, event handlers, hrefs, and
+	// enforce that http://www.w3.org/2000/svg is the ONLY URL permitted in SVG
+	// markup/attributes and https://www.gnu.org/licenses/ is ONLY permitted inside
+	// a top-of-file XML comment license header.
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	seenRootElem := false
+	tokenSVGNSCount := 0
+	tokenLicenseURLCount := 0
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			errs = append(errs, name+": XML decode error: "+err.Error())
+			return errs
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			seenRootElem = true
+			tag := strings.ToLower(v.Name.Local)
+			if forbiddenTags[tag] {
+				errs = append(errs, name+": forbidden SVG/HTML element <"+v.Name.Local+">")
+			}
+			for _, attr := range v.Attr {
+				attrName := strings.ToLower(attr.Name.Local)
+				if strings.HasPrefix(attrName, "on") {
+					errs = append(errs, name+": forbidden event handler attribute "+attr.Name.Local+" on <"+v.Name.Local+">")
+				}
+				if attrName == "href" || attrName == "src" {
+					errs = append(errs, name+": unexpected external reference attribute "+attr.Name.Local+"="+attr.Value+" on <"+v.Name.Local+">")
+				}
+				if attr.Name.Space == "" && attrName == "xmlns" && tag == "svg" {
+					if attr.Value != allowedSVGNS {
+						errs = append(errs, name+": disallowed xmlns="+attr.Value+" on <"+v.Name.Local+">")
+					} else {
+						tokenSVGNSCount++
+					}
+					continue
+				}
+				if urlPattern.MatchString(attr.Value) {
+					errs = append(errs, name+": unexpected URL in attribute "+attr.Name.Local+"="+attr.Value+" on <"+v.Name.Local+">")
+				}
+			}
+		case xml.CharData:
+			if match := urlPattern.FindString(string(v)); match != "" {
+				errs = append(errs, name+": disallowed URL or scheme "+match+" in SVG text content")
+			}
+		case xml.Comment:
+			comment := string(v)
+			matches := urlPattern.FindAllString(comment, -1)
+			if len(matches) > 0 {
+				isLicenseHeader := !seenRootElem &&
+					strings.Contains(comment, "Copyright (C)") &&
+					strings.Contains(comment, "GNU General Public License")
+				if !isLicenseHeader {
+					errs = append(errs, name+": URL found in non-license-header XML comment")
+				}
+				for _, m := range matches {
+					if m != allowedLicenseURL {
+						errs = append(errs, name+": disallowed URL or scheme "+m+" in XML comment")
+					} else if isLicenseHeader {
+						tokenLicenseURLCount++
+					}
+				}
+			}
+		case xml.ProcInst:
+			errs = append(errs, name+": unexpected XML processing instruction <?"+v.Target+"?>")
+		case xml.Directive:
+			errs = append(errs, name+": unexpected XML directive (e.g. DOCTYPE/ENTITY): "+string(v))
+		}
+	}
+
+	if rawSVGNSCount != tokenSVGNSCount {
+		errs = append(errs, name+": raw SVG namespace URL count does not match <svg xmlns> attribute count")
+	}
+	if rawLicenseURLCount != tokenLicenseURLCount {
+		errs = append(errs, name+": raw license URL count does not match XML comment license header count")
+	}
+	return errs
+}
+
+func TestStaticIconsSecurityNoScriptsOrExternalURLs(t *testing.T) {
+	env := newTestEnv(t)
+
 	for name := range allowedIcons {
 		name := name
 		t.Run(name, func(t *testing.T) {
@@ -304,56 +428,54 @@ func TestStaticIconsSecurityNoScriptsOrExternalURLs(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("GET /static/icons/%s status = %d, want 200", name, rec.Code)
 			}
-
-			raw := rec.Body.String()
-			if strings.Contains(strings.ToLower(raw), "<script") {
-				t.Errorf("%s: contains <script tag", name)
-			}
-
-			// Verify no external URLs, javascript:, data:, or protocol-relative URLs
-			// anywhere in the raw SVG except the standard SVG XML namespace.
-			for _, match := range urlPattern.FindAllString(raw, -1) {
-				if match != allowedSVGNS {
-					t.Errorf("%s: disallowed URL or scheme %q found in SVG", name, match)
-				}
-			}
-
-			// Walk every XML token to catch forbidden elements, event handlers, and hrefs.
-			dec := xml.NewDecoder(bytes.NewReader(rec.Body.Bytes()))
-			for {
-				tok, err := dec.Token()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					t.Fatalf("%s: XML decode error: %v", name, err)
-				}
-				switch v := tok.(type) {
-				case xml.StartElement:
-					tag := strings.ToLower(v.Name.Local)
-					if forbiddenTags[tag] {
-						t.Errorf("%s: forbidden SVG/HTML element <%s>", name, v.Name.Local)
-					}
-					for _, attr := range v.Attr {
-						attrName := strings.ToLower(attr.Name.Local)
-						if strings.HasPrefix(attrName, "on") {
-							t.Errorf("%s: forbidden event handler attribute %q on <%s>", name, attr.Name.Local, v.Name.Local)
-						}
-						if attrName == "href" || attrName == "src" {
-							t.Errorf("%s: unexpected external reference attribute %q=%q on <%s>", name, attr.Name.Local, attr.Value, v.Name.Local)
-						}
-						if attrName != "xmlns" && urlPattern.MatchString(attr.Value) {
-							t.Errorf("%s: unexpected URL in attribute %s=%q", name, attr.Name.Local, attr.Value)
-						}
-					}
-				case xml.ProcInst:
-					t.Errorf("%s: unexpected XML processing instruction <?%s?>", name, v.Target)
-				case xml.Directive:
-					t.Errorf("%s: unexpected XML directive (e.g. DOCTYPE/ENTITY): %q", name, string(v))
-				}
+			for _, msg := range validateSVGSecurity(name, rec.Body.Bytes()) {
+				t.Error(msg)
 			}
 		})
 	}
+
+	// Verify the security validator itself strictly rejects https://www.gnu.org/licenses/
+	// anywhere outside a top-of-file XML comment license header, as well as any other URL.
+	t.Run("rejects license URL outside XML license comment", func(t *testing.T) {
+		badSVGs := []struct {
+			name string
+			svg  string
+		}{
+			{
+				name: "license URL in attribute",
+				svg:  `<svg xmlns="http://www.w3.org/2000/svg" data-license="https://www.gnu.org/licenses/"><rect width="64" height="64"/></svg>`,
+			},
+			{
+				name: "license URL in xmlns",
+				svg:  `<svg xmlns="https://www.gnu.org/licenses/"><rect width="64" height="64"/></svg>`,
+			},
+			{
+				name: "license URL in text element",
+				svg:  `<svg xmlns="http://www.w3.org/2000/svg"><text>https://www.gnu.org/licenses/</text></svg>`,
+			},
+			{
+				name: "license URL in non-license comment",
+				svg:  `<!-- https://www.gnu.org/licenses/ --><svg xmlns="http://www.w3.org/2000/svg"><rect width="64" height="64"/></svg>`,
+			},
+			{
+				name: "license URL in comment inside svg element",
+				svg:  `<svg xmlns="http://www.w3.org/2000/svg"><!-- Copyright (C) 2026 GNU General Public License https://www.gnu.org/licenses/ --><rect width="64" height="64"/></svg>`,
+			},
+			{
+				name: "other external URL in license comment",
+				svg:  `<!-- Copyright (C) 2026 GNU General Public License https://evil.example/ --><svg xmlns="http://www.w3.org/2000/svg"><rect width="64" height="64"/></svg>`,
+			},
+			{
+				name: "svg namespace URL in non-xmlns attribute",
+				svg:  `<svg xmlns="http://www.w3.org/2000/svg"><rect data-x="http://www.w3.org/2000/svg" width="64" height="64"/></svg>`,
+			},
+		}
+		for _, tc := range badSVGs {
+			if errs := validateSVGSecurity(tc.name, []byte(tc.svg)); len(errs) == 0 {
+				t.Errorf("%s: expected security validation failure, got none", tc.name)
+			}
+		}
+	})
 }
 
 func TestStaticIconsNotFoundAndPathTraversal(t *testing.T) {
