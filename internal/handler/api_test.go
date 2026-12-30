@@ -771,3 +771,141 @@ func TestClockDrivenAutoExpiryOverHTTP(t *testing.T) {
 		t.Errorf("DELETE after second lease expiry status = %d, want 204", rec.Code)
 	}
 }
+
+func TestAPIDeviceIconCreateAndUpdate(t *testing.T) {
+	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
+
+	// 1. POST /api/v1/resources with explicit valid icons, omitted/empty/null default, and case/whitespace normalization.
+	createCases := []struct {
+		name string
+		body string
+		want model.DeviceIcon
+	}{
+		{name: "explicit laptop", body: `{"name":"Dev-Laptop","description":"ThinkPad","icon":"laptop"}`, want: model.IconLaptop},
+		{name: "explicit smartphone", body: `{"name":"Dev-Phone","description":"Pixel","icon":"smartphone"}`, want: model.IconSmartphone},
+		{name: "explicit chip", body: `{"name":"Dev-Chip","description":"FPGA","icon":"chip"}`, want: model.IconChip},
+		{name: "explicit gear", body: `{"name":"Dev-Gear","description":"Generic","icon":"gear"}`, want: model.IconGear},
+		{name: "omitted icon defaults to gear", body: `{"name":"Dev-Omitted","description":"No icon field"}`, want: model.IconGear},
+		{name: "empty icon defaults to gear", body: `{"name":"Dev-Empty","description":"Empty icon","icon":""}`, want: model.IconGear},
+		{name: "whitespace icon defaults to gear", body: `{"name":"Dev-Spaces","description":"Spaces","icon":"   "}`, want: model.IconGear},
+		{name: "null icon defaults to gear", body: `{"name":"Dev-Null","description":"Null","icon":null}`, want: model.IconGear},
+		{name: "normalized mixed-case padded", body: `{"name":"Dev-Norm","description":"Normalized","icon":"  SmartPhone\t"}`, want: model.IconSmartphone},
+	}
+
+	created := make(map[string]model.Resource, len(createCases))
+	for _, tc := range createCases {
+		t.Run("POST "+tc.name, func(t *testing.T) {
+			rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", tc.body, adminTok)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("POST status = %d, want 201 (body=%q)", rec.Code, rec.Body.String())
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("unmarshal raw JSON: %v", err)
+			}
+			if raw["icon"] != string(tc.want) {
+				t.Errorf("JSON icon = %v, want %q (body=%s)", raw["icon"], tc.want, rec.Body.String())
+			}
+			res := decodeResource(t, rec)
+			if res.Icon != tc.want {
+				t.Errorf("decoded Icon = %q, want %q", res.Icon, tc.want)
+			}
+			// Verify GET by ID returns the persisted icon.
+			getRec := env.doJSONBearer(http.MethodGet, fmt.Sprintf("/api/v1/resources/%d", res.ID), "", userTok)
+			if getRec.Code != http.StatusOK {
+				t.Fatalf("GET status = %d, want 200", getRec.Code)
+			}
+			if got := decodeResource(t, getRec); got.Icon != tc.want {
+				t.Errorf("GET Icon = %q, want %q", got.Icon, tc.want)
+			}
+			created[tc.name] = res
+		})
+	}
+
+	// 2. POST /api/v1/resources with invalid icons -> 400 Bad Request.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "unknown icon", body: `{"name":"Bad-1","icon":"server"}`},
+		{name: "svg filename", body: `{"name":"Bad-2","icon":"device-laptop.svg"}`},
+		{name: "path traversal", body: `{"name":"Bad-3","icon":"../site.svg"}`},
+		{name: "non-string icon", body: `{"name":"Bad-4","icon":123}`},
+	} {
+		t.Run("POST invalid "+tc.name, func(t *testing.T) {
+			rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", tc.body, adminTok)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST invalid icon status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+			}
+			decodeErrorResponse(t, rec)
+		})
+	}
+
+	// 3. PUT /api/v1/resources/:id changing icon, preserving icon on omission, and rejecting invalid icon.
+	target := created["explicit laptop"]
+	idPath := fmt.Sprintf("/api/v1/resources/%d", target.ID)
+
+	// Change icon from laptop -> chip (with case/whitespace normalization).
+	rec := env.doJSONBearer(http.MethodPut, idPath, `{"name":"Dev-Laptop","description":"Now a chip","icon":"  ChIp  "}`, adminTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT change icon status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if updated := decodeResource(t, rec); updated.Icon != model.IconChip {
+		t.Errorf("PUT change icon = %q, want %q", updated.Icon, model.IconChip)
+	}
+
+	// Omitting icon (or empty/whitespace icon) preserves existing icon ("chip").
+	for _, body := range []string{
+		`{"name":"Dev-Laptop","description":"Omitted icon"}`,
+		`{"name":"Dev-Laptop","description":"Empty icon","icon":""}`,
+		`{"name":"Dev-Laptop","description":"Whitespace icon","icon":"   "}`,
+	} {
+		rec = env.doJSONBearer(http.MethodPut, idPath, body, adminTok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s status = %d, want 200 (body=%q)", body, rec.Code, rec.Body.String())
+		}
+		if preserved := decodeResource(t, rec); preserved.Icon != model.IconChip {
+			t.Errorf("PUT %s reset Icon to %q, want preserved %q", body, preserved.Icon, model.IconChip)
+		}
+	}
+
+	// Invalid icon on PUT returns 400 and does NOT mutate existing row.
+	for _, badBody := range []string{
+		`{"name":"Mutated","description":"Bad","icon":"server"}`,
+		`{"name":"Mutated","description":"Bad","icon":"../site.svg"}`,
+		`{"name":"Mutated","description":"Bad","icon":42}`,
+	} {
+		rec = env.doJSONBearer(http.MethodPut, idPath, badBody, adminTok)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT invalid icon (%s) status = %d, want 400 (body=%q)", badBody, rec.Code, rec.Body.String())
+		}
+		decodeErrorResponse(t, rec)
+	}
+	afterBad := decodeResource(t, env.doJSONBearer(http.MethodGet, idPath, "", adminTok))
+	if afterBad.Name != "Dev-Laptop" || afterBad.Icon != model.IconChip {
+		t.Errorf("row mutated after invalid PUT: got %+v, want Name=Dev-Laptop Icon=chip", afterBad)
+	}
+
+	// Non-admin cannot POST or PUT icon -> 403 Forbidden.
+	if rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"User-Node","icon":"laptop"}`, userTok); rec.Code != http.StatusForbidden {
+		t.Errorf("user POST with icon status = %d, want 403", rec.Code)
+	}
+	if rec := env.doJSONBearer(http.MethodPut, idPath, `{"name":"Dev-Laptop","icon":"gear"}`, userTok); rec.Code != http.StatusForbidden {
+		t.Errorf("user PUT with icon status = %d, want 403", rec.Code)
+	}
+
+	// Admin can update icon while resource is actively booked without losing booking state.
+	if rec := env.doJSONBearer(http.MethodPost, idPath+"/book", `{"duration":"1h"}`, userTok); rec.Code != http.StatusOK {
+		t.Fatalf("book status = %d, want 200", rec.Code)
+	}
+	rec = env.doJSONBearer(http.MethodPut, idPath, `{"name":"Dev-Laptop","description":"Booked & updated","icon":"smartphone"}`, adminTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT icon while booked status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	bookedUpdated := decodeResource(t, rec)
+	if bookedUpdated.Icon != model.IconSmartphone || bookedUpdated.State != model.StateBooked || bookedUpdated.Booking == nil || bookedUpdated.Booking.BookedBy != apiUserUser {
+		t.Errorf("PUT icon while booked = %+v, want smartphone icon with active user booking", bookedUpdated)
+	}
+}

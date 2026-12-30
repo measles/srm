@@ -20,6 +20,106 @@ func TestStateConstants(t *testing.T) {
 	}
 }
 
+func TestDeviceIconConstantsAndOptions(t *testing.T) {
+	if got, want := string(IconLaptop), "laptop"; got != want {
+		t.Fatalf("IconLaptop = %q, want %q", got, want)
+	}
+	if got, want := string(IconSmartphone), "smartphone"; got != want {
+		t.Fatalf("IconSmartphone = %q, want %q", got, want)
+	}
+	if got, want := string(IconChip), "chip"; got != want {
+		t.Fatalf("IconChip = %q, want %q", got, want)
+	}
+	if got, want := string(IconGear), "gear"; got != want {
+		t.Fatalf("IconGear = %q, want %q", got, want)
+	}
+	if DefaultDeviceIcon != IconGear {
+		t.Fatalf("DefaultDeviceIcon = %q, want %q", DefaultDeviceIcon, IconGear)
+	}
+
+	wantOptions := []DeviceIconOption{
+		{Value: IconLaptop, Label: "Laptop", File: "device-laptop.svg"},
+		{Value: IconSmartphone, Label: "Smartphone", File: "device-smartphone.svg"},
+		{Value: IconChip, Label: "Chip", File: "device-chip.svg"},
+		{Value: IconGear, Label: "Gear", File: "device-gear.svg"},
+	}
+
+	gotOptions := DeviceIconOptions()
+	if !reflect.DeepEqual(gotOptions, wantOptions) {
+		t.Fatalf("DeviceIconOptions() = %+v, want %+v", gotOptions, wantOptions)
+	}
+
+	// Mutating the returned slice must not affect subsequent calls.
+	gotOptions[0].Label = "Mutated"
+	gotAgain := DeviceIconOptions()
+	if !reflect.DeepEqual(gotAgain, wantOptions) {
+		t.Fatalf("DeviceIconOptions() mutated across calls: got %+v, want %+v", gotAgain, wantOptions)
+	}
+}
+
+func TestParseDeviceIcon(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want DeviceIcon
+	}{
+		{raw: "laptop", want: IconLaptop},
+		{raw: "smartphone", want: IconSmartphone},
+		{raw: "chip", want: IconChip},
+		{raw: "gear", want: IconGear},
+		{raw: "  LAPTOP  ", want: IconLaptop},
+		{raw: "\tSmartPhone\n", want: IconSmartphone},
+		{raw: "  ChIp ", want: IconChip},
+		{raw: "GEAR", want: IconGear},
+	}
+	for _, tc := range validCases {
+		got, ok := ParseDeviceIcon(tc.raw)
+		if !ok || got != tc.want {
+			t.Errorf("ParseDeviceIcon(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"\t\n",
+		"server",
+		"desktop",
+		"laptops",
+		"device-gear.svg",
+		"../site.svg",
+		"gear; DROP TABLE resources",
+		"gear\x00",
+	}
+	for _, raw := range invalidCases {
+		got, ok := ParseDeviceIcon(raw)
+		if ok || got != "" {
+			t.Errorf("ParseDeviceIcon(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		}
+	}
+}
+
+func TestDeviceIconMeta(t *testing.T) {
+	cases := []struct {
+		in   DeviceIcon
+		want DeviceIconOption
+	}{
+		{in: IconLaptop, want: DeviceIconOption{Value: IconLaptop, Label: "Laptop", File: "device-laptop.svg"}},
+		{in: IconSmartphone, want: DeviceIconOption{Value: IconSmartphone, Label: "Smartphone", File: "device-smartphone.svg"}},
+		{in: IconChip, want: DeviceIconOption{Value: IconChip, Label: "Chip", File: "device-chip.svg"}},
+		{in: IconGear, want: DeviceIconOption{Value: IconGear, Label: "Gear", File: "device-gear.svg"}},
+		// Unknown, empty, and non-canonical values fall back to DefaultDeviceIcon (gear).
+		{in: "", want: DeviceIconOption{Value: IconGear, Label: "Gear", File: "device-gear.svg"}},
+		{in: DeviceIcon("unknown"), want: DeviceIconOption{Value: IconGear, Label: "Gear", File: "device-gear.svg"}},
+		{in: DeviceIcon("LAPTOP"), want: DeviceIconOption{Value: IconGear, Label: "Gear", File: "device-gear.svg"}},
+	}
+	for _, tc := range cases {
+		got := DeviceIconMeta(tc.in)
+		if got != tc.want {
+			t.Errorf("DeviceIconMeta(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestResourceJSONAvailableOmitsBooking(t *testing.T) {
 	createdAt := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	updatedAt := time.Date(2026, 12, 30, 11, 30, 0, 0, time.UTC)
@@ -28,6 +128,7 @@ func TestResourceJSONAvailableOmitsBooking(t *testing.T) {
 		ID:          42,
 		Name:        "Build Node 1",
 		Description: "",
+		Icon:        IconLaptop,
 		State:       StateAvailable,
 		Booking:     nil,
 		CreatedAt:   createdAt,
@@ -48,7 +149,7 @@ func TestResourceJSONAvailableOmitsBooking(t *testing.T) {
 		t.Fatalf("expected 'booking' field to be omitted for available resource, got %s", string(data))
 	}
 
-	wantKeys := []string{"id", "name", "description", "state", "created_at", "updated_at"}
+	wantKeys := []string{"id", "name", "description", "icon", "state", "created_at", "updated_at"}
 	if len(raw) != len(wantKeys) {
 		t.Fatalf("got %d JSON keys (%v), want %d (%v)", len(raw), raw, len(wantKeys), wantKeys)
 	}
@@ -67,6 +168,9 @@ func TestResourceJSONAvailableOmitsBooking(t *testing.T) {
 	if raw["description"] != "" {
 		t.Errorf("description = %v, want empty string", raw["description"])
 	}
+	if raw["icon"] != "laptop" {
+		t.Errorf("icon = %v, want %q", raw["icon"], "laptop")
+	}
 	if raw["state"] != "available" {
 		t.Errorf("state = %v, want %q", raw["state"], "available")
 	}
@@ -84,7 +188,7 @@ func TestResourceJSONAvailableOmitsBooking(t *testing.T) {
 	if decoded.Booking != nil {
 		t.Errorf("round-trip Booking = %+v, want nil", decoded.Booking)
 	}
-	if decoded.ID != res.ID || decoded.Name != res.Name || decoded.Description != res.Description || decoded.State != res.State {
+	if decoded.ID != res.ID || decoded.Name != res.Name || decoded.Description != res.Description || decoded.Icon != res.Icon || decoded.State != res.State {
 		t.Errorf("round-trip mismatch: got %+v, want %+v", decoded, res)
 	}
 	if !decoded.CreatedAt.Equal(res.CreatedAt) || !decoded.UpdatedAt.Equal(res.UpdatedAt) {
@@ -101,6 +205,7 @@ func TestResourceJSONBookedIncludesBooking(t *testing.T) {
 		ID:          1,
 		Name:        "Staging Server A",
 		Description: "Linux build runner in lab rack 2",
+		Icon:        IconChip,
 		State:       StateBooked,
 		Booking: &Booking{
 			BookedBy:    "user",
@@ -122,6 +227,9 @@ func TestResourceJSONBookedIncludesBooking(t *testing.T) {
 		t.Fatalf("json.Unmarshal into map error = %v", err)
 	}
 
+	if raw["icon"] != "chip" {
+		t.Errorf("icon = %v, want %q", raw["icon"], "chip")
+	}
 	if raw["state"] != "booked" {
 		t.Errorf("state = %v, want %q", raw["state"], "booked")
 	}
@@ -173,6 +281,9 @@ func TestResourceJSONBookedIncludesBooking(t *testing.T) {
 	if decoded.Booking == nil {
 		t.Fatal("round-trip Booking is nil, want non-nil")
 	}
+	if decoded.Icon != IconChip {
+		t.Errorf("round-trip Icon = %q, want %q", decoded.Icon, IconChip)
+	}
 	if decoded.Booking.BookedBy != "user" || decoded.Booking.Duration != "2h" {
 		t.Errorf("round-trip Booking = %+v, want booked_by=user duration=2h", decoded.Booking)
 	}
@@ -183,21 +294,21 @@ func TestResourceJSONBookedIncludesBooking(t *testing.T) {
 }
 
 func TestRequestDTOsJSON(t *testing.T) {
-	t.Run("CreateResourceRequest with optional description", func(t *testing.T) {
+	t.Run("CreateResourceRequest with optional description and icon omitempty", func(t *testing.T) {
 		var req CreateResourceRequest
 		if err := json.Unmarshal([]byte(`{"name":"Lab GPU 1"}`), &req); err != nil {
 			t.Fatalf("unmarshal error = %v", err)
 		}
-		if req.Name != "Lab GPU 1" || req.Description != "" {
-			t.Errorf("got %+v, want Name='Lab GPU 1' Description=''", req)
+		if req.Name != "Lab GPU 1" || req.Description != "" || req.Icon != "" {
+			t.Errorf("got %+v, want Name='Lab GPU 1' Description='' Icon=''", req)
 		}
 
 		var full CreateResourceRequest
 		if err := json.Unmarshal([]byte(`{"name":"Lab GPU 1","description":"A100 80GB"}`), &full); err != nil {
 			t.Fatalf("unmarshal full error = %v", err)
 		}
-		if full.Name != "Lab GPU 1" || full.Description != "A100 80GB" {
-			t.Errorf("got %+v, want Name='Lab GPU 1' Description='A100 80GB'", full)
+		if full.Name != "Lab GPU 1" || full.Description != "A100 80GB" || full.Icon != "" {
+			t.Errorf("got %+v, want Name='Lab GPU 1' Description='A100 80GB' Icon=''", full)
 		}
 
 		encoded, err := json.Marshal(full)
@@ -205,17 +316,32 @@ func TestRequestDTOsJSON(t *testing.T) {
 			t.Fatalf("marshal error = %v", err)
 		}
 		if string(encoded) != `{"name":"Lab GPU 1","description":"A100 80GB"}` {
-			t.Errorf("encoded = %s, want exact JSON keys", string(encoded))
+			t.Errorf("encoded (empty icon) = %s, want icon omitted", string(encoded))
+		}
+
+		var withIcon CreateResourceRequest
+		if err := json.Unmarshal([]byte(`{"name":"Lab GPU 1","description":"A100 80GB","icon":"chip"}`), &withIcon); err != nil {
+			t.Fatalf("unmarshal with icon error = %v", err)
+		}
+		if withIcon.Icon != IconChip {
+			t.Errorf("withIcon.Icon = %q, want %q", withIcon.Icon, IconChip)
+		}
+		encodedWithIcon, err := json.Marshal(withIcon)
+		if err != nil {
+			t.Fatalf("marshal with icon error = %v", err)
+		}
+		if string(encodedWithIcon) != `{"name":"Lab GPU 1","description":"A100 80GB","icon":"chip"}` {
+			t.Errorf("encoded (with icon) = %s, want exact JSON keys", string(encodedWithIcon))
 		}
 	})
 
-	t.Run("UpdateResourceRequest round-trip", func(t *testing.T) {
+	t.Run("UpdateResourceRequest round-trip with and without icon", func(t *testing.T) {
 		var req UpdateResourceRequest
 		if err := json.Unmarshal([]byte(`{"name":"Renamed","description":"Updated desc"}`), &req); err != nil {
 			t.Fatalf("unmarshal error = %v", err)
 		}
-		if req.Name != "Renamed" || req.Description != "Updated desc" {
-			t.Errorf("got %+v, want Name='Renamed' Description='Updated desc'", req)
+		if req.Name != "Renamed" || req.Description != "Updated desc" || req.Icon != "" {
+			t.Errorf("got %+v, want Name='Renamed' Description='Updated desc' Icon=''", req)
 		}
 
 		encoded, err := json.Marshal(req)
@@ -223,7 +349,22 @@ func TestRequestDTOsJSON(t *testing.T) {
 			t.Fatalf("marshal error = %v", err)
 		}
 		if string(encoded) != `{"name":"Renamed","description":"Updated desc"}` {
-			t.Errorf("encoded = %s, want exact JSON keys", string(encoded))
+			t.Errorf("encoded (empty icon) = %s, want icon omitted", string(encoded))
+		}
+
+		var withIcon UpdateResourceRequest
+		if err := json.Unmarshal([]byte(`{"name":"Renamed","description":"Updated desc","icon":"smartphone"}`), &withIcon); err != nil {
+			t.Fatalf("unmarshal with icon error = %v", err)
+		}
+		if withIcon.Icon != IconSmartphone {
+			t.Errorf("withIcon.Icon = %q, want %q", withIcon.Icon, IconSmartphone)
+		}
+		encodedWithIcon, err := json.Marshal(withIcon)
+		if err != nil {
+			t.Fatalf("marshal with icon error = %v", err)
+		}
+		if string(encodedWithIcon) != `{"name":"Renamed","description":"Updated desc","icon":"smartphone"}` {
+			t.Errorf("encoded (with icon) = %s, want exact JSON keys", string(encodedWithIcon))
 		}
 	})
 

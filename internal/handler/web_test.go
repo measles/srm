@@ -292,15 +292,15 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed resources: one available, one booked by user, one booked by admin.
-	rAvail, err := env.store.Create(ctx, "Lab Box Free", "Ready for use")
+	rAvail, err := env.store.Create(ctx, "Lab Box Free", "Ready for use", model.IconLaptop)
 	if err != nil {
 		t.Fatalf("Create(avail) error: %v", err)
 	}
-	rUserBooked, err := env.store.Create(ctx, "GPU Node User", "Lab GPU rig")
+	rUserBooked, err := env.store.Create(ctx, "GPU Node User", "Lab GPU rig", model.IconChip)
 	if err != nil {
 		t.Fatalf("Create(userBooked) error: %v", err)
 	}
-	rAdminBooked, err := env.store.Create(ctx, "Switch Admin", "Core lab switch")
+	rAdminBooked, err := env.store.Create(ctx, "Switch Admin", "Core lab switch", model.IconGear)
 	if err != nil {
 		t.Fatalf("Create(adminBooked) error: %v", err)
 	}
@@ -419,7 +419,7 @@ func TestWebXSSEscaping(t *testing.T) {
 
 	xssName := `<script>alert("name")</script>`
 	xssDesc := `<img src=x onerror=alert("desc")>`
-	if _, err := env.store.Create(context.Background(), xssName, xssDesc); err != nil {
+	if _, err := env.store.Create(context.Background(), xssName, xssDesc, ""); err != nil {
 		t.Fatalf("Create(xss) error: %v", err)
 	}
 
@@ -530,7 +530,7 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
 	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
 
-	res, err := env.store.Create(ctx, "Lab Switch 1", "Core")
+	res, err := env.store.Create(ctx, "Lab Switch 1", "Core", model.IconGear)
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
@@ -615,5 +615,91 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	finalState, err := env.store.Get(ctx, res.ID)
 	if err != nil || finalState.State != model.StateAvailable {
 		t.Fatalf("after owner release got %+v (err=%v), want available", finalState, err)
+	}
+}
+
+func TestWebPRGDeviceIcons(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+
+	// 1. Create with explicit icon -> stores normalized icon.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources", url.Values{
+		"name":        {"Lab Laptop"},
+		"description": {"ThinkPad"},
+		"icon":        {"  LAPTOP "},
+	}, adminCookies), "msg")
+
+	// 2. Create with omitted icon -> defaults to gear.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources", url.Values{
+		"name":        {"Lab Default"},
+		"description": {"No icon"},
+	}, adminCookies), "msg")
+
+	list, err := env.store.List(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 resources, got %d (err=%v)", len(list), err)
+	}
+	if list[0].Icon != model.IconLaptop {
+		t.Errorf("list[0].Icon = %q, want %q", list[0].Icon, model.IconLaptop)
+	}
+	if list[1].Icon != model.IconGear {
+		t.Errorf("list[1].Icon = %q, want %q", list[1].Icon, model.IconGear)
+	}
+
+	// 3. Create with invalid XSS-shaped icon -> 303 /?err=... and flash is HTML-escaped.
+	errLoc := assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources", url.Values{
+		"name": {"Bad Icon Device"},
+		"icon": {"<script>alert(1)</script>"},
+	}, adminCookies), "err")
+	errPage := env.doWeb(http.MethodGet, errLoc, nil, adminCookies)
+	if errPage.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", errLoc, errPage.Code)
+	}
+	if strings.Contains(errPage.Body.String(), "<script>") {
+		t.Fatalf("invalid icon error flash was not HTML-escaped")
+	}
+
+	editPath := fmt.Sprintf("/ui/resources/%d/edit", list[0].ID)
+
+	// 4. Edit omitting icon preserves existing laptop icon.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, editPath, url.Values{
+		"name":        {"Lab Laptop v2"},
+		"description": {"Preserved icon"},
+	}, adminCookies), "msg")
+	got, err := env.store.Get(ctx, list[0].ID)
+	if err != nil {
+		t.Fatalf("Get() error: %v", err)
+	}
+	if got.Icon != model.IconLaptop || got.Name != "Lab Laptop v2" {
+		t.Errorf("after edit without icon got %+v, want laptop & Lab Laptop v2", got)
+	}
+
+	// 5. Edit with explicit icon updates icon.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, editPath, url.Values{
+		"name":        {"Lab Laptop v2"},
+		"description": {"Now chip"},
+		"icon":        {"  ChIp "},
+	}, adminCookies), "msg")
+	got, err = env.store.Get(ctx, list[0].ID)
+	if err != nil {
+		t.Fatalf("Get() error: %v", err)
+	}
+	if got.Icon != model.IconChip {
+		t.Errorf("after edit with chip icon got %q, want %q", got.Icon, model.IconChip)
+	}
+
+	// 6. Edit with invalid icon -> 303 /?err=... and row remains unchanged.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, editPath, url.Values{
+		"name":        {"Should Not Save"},
+		"description": {"Bad"},
+		"icon":        {"invalid-icon"},
+	}, adminCookies), "err")
+	gotAfterBad, err := env.store.Get(ctx, list[0].ID)
+	if err != nil {
+		t.Fatalf("Get() error: %v", err)
+	}
+	if gotAfterBad.Name != "Lab Laptop v2" || gotAfterBad.Icon != model.IconChip {
+		t.Errorf("row mutated after invalid icon web edit: got %+v", gotAfterBad)
 	}
 }

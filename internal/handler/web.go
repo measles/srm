@@ -151,7 +151,7 @@ func (h *Handler) webCreateResource(c *gin.Context) {
 		return
 	}
 
-	created, err := h.store.Create(c.Request.Context(), name, description)
+	created, err := h.store.Create(c.Request.Context(), name, description, model.DeviceIcon(c.PostForm("icon")))
 	if err != nil {
 		redirectStoreErr(c, err)
 		return
@@ -173,7 +173,7 @@ func (h *Handler) webUpdateResource(c *gin.Context) {
 		return
 	}
 
-	updated, err := h.store.Update(c.Request.Context(), id, name, description)
+	updated, err := h.store.Update(c.Request.Context(), id, name, description, model.DeviceIcon(c.PostForm("icon")))
 	if err != nil {
 		redirectStoreErr(c, err)
 		return
