@@ -149,7 +149,9 @@
       <div class="meta">
         <span>Signed in as <strong>{{.Principal.Username}}</strong></span>
         <span class="badge {{if .IsAdmin}}badge-admin{{else}}badge-user{{end}}">{{.Principal.Role}}</span>
-        <a href="/api/v1/resources">JSON API</a>
+        <form method="post" action="/ui/logout">
+          <button type="submit">Log off</button>
+        </form>
       </div>
     </header>
 

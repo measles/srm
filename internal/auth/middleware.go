@@ -9,14 +9,37 @@ import (
 	"resource-manager/internal/model"
 )
 
+// Role identifies the authorization level of an authenticated JWT principal.
+type Role string
+
 const (
+	RoleAdmin Role = "admin"
+	RoleUser  Role = "user"
+
 	// AccessCookieName is the HttpOnly cookie carrying the short-lived access JWT for the Web UI.
 	AccessCookieName = "rm_access_token"
 	// RefreshCookieName is the HttpOnly cookie carrying the sliding refresh JWT for the Web UI.
 	RefreshCookieName = "rm_refresh_token"
 
-	bearerAuthRealm = `Bearer realm="Resource Manager"`
+	principalContextKey = "auth.principal"
+	bearerAuthRealm     = `Bearer realm="Resource Manager"`
 )
+
+// Principal represents the authenticated caller attached to a Gin request context.
+type Principal struct {
+	Username string
+	Role     Role
+}
+
+// FromContext retrieves the authenticated Principal from a Gin context.
+func FromContext(c *gin.Context) (Principal, bool) {
+	v, ok := c.Get(principalContextKey)
+	if !ok {
+		return Principal{}, false
+	}
+	p, ok := v.(Principal)
+	return p, ok
+}
 
 // SetAuthCookies writes the access and refresh JWTs as HttpOnly SameSite=Lax cookies.
 func SetAuthCookies(c *gin.Context, pair TokenPair) {
@@ -120,6 +143,45 @@ func WebMiddleware(tm *TokenManager) gin.HandlerFunc {
 		c.Data(http.StatusUnauthorized, "text/plain; charset=utf-8", []byte("unauthorized\n"))
 		c.Abort()
 	}
+}
+
+// RequireAdmin restricts a route to authenticated callers holding RoleAdmin.
+func RequireAdmin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p, ok := FromContext(c)
+		if !ok {
+			abortUnauthorized(c)
+			return
+		}
+		if p.Role != RoleAdmin {
+			abortForbidden(c)
+			return
+		}
+		c.Next()
+	}
+}
+
+func isAPIPath(c *gin.Context) bool {
+	return strings.HasPrefix(c.Request.URL.Path, "/api/")
+}
+
+func abortUnauthorized(c *gin.Context) {
+	if isAPIPath(c) {
+		c.Header("WWW-Authenticate", bearerAuthRealm)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, model.ErrorResponse{Error: "unauthorized"})
+		return
+	}
+	c.Data(http.StatusUnauthorized, "text/plain; charset=utf-8", []byte("unauthorized\n"))
+	c.Abort()
+}
+
+func abortForbidden(c *gin.Context) {
+	if isAPIPath(c) {
+		c.AbortWithStatusJSON(http.StatusForbidden, model.ErrorResponse{Error: "admin privileges required"})
+		return
+	}
+	c.Data(http.StatusForbidden, "text/plain; charset=utf-8", []byte("forbidden: admin privileges required\n"))
+	c.Abort()
 }
 
 func extractBearerToken(header string) (string, bool) {

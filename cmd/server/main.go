@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"resource-manager/internal/auth"
 	"resource-manager/internal/config"
 	"resource-manager/internal/handler"
 	"resource-manager/internal/store"
@@ -49,6 +50,11 @@ func run(ctx context.Context, cfg config.Config, onListen func(addr string)) err
 		return fmt.Errorf("validate config: %w", err)
 	}
 
+	tm, err := auth.NewTokenManager(cfg.Auth)
+	if err != nil {
+		return fmt.Errorf("init token manager: %w", err)
+	}
+
 	s, err := store.Open(cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
@@ -62,7 +68,7 @@ func run(ctx context.Context, cfg config.Config, onListen func(addr string)) err
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           handler.NewRouter(s, cfg.Auth),
+		Handler:           handler.NewRouter(s, tm),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 

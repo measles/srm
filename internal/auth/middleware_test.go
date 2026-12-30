@@ -578,4 +578,41 @@ func TestRequireAdminWithJWTMiddlewares(t *testing.T) {
 			t.Errorf("expected renewed Set-Cookie headers for admin after transparent refresh")
 		}
 	})
+
+	t.Run("RequireAdmin missing principal fallback uses Bearer realm on API and plain 401 on Web", func(t *testing.T) {
+		standalone := gin.New()
+		standalone.POST("/api/v1/resources", RequireAdmin(), func(c *gin.Context) {
+			c.Status(http.StatusCreated)
+		})
+		standalone.POST("/ui/resources", RequireAdmin(), func(c *gin.Context) {
+			c.Status(http.StatusSeeOther)
+		})
+
+		apiReq := httptest.NewRequest(http.MethodPost, "/api/v1/resources", nil)
+		apiW := httptest.NewRecorder()
+		standalone.ServeHTTP(apiW, apiReq)
+		if apiW.Code != http.StatusUnauthorized {
+			t.Fatalf("API status = %d, want 401", apiW.Code)
+		}
+		if got := apiW.Header().Get("WWW-Authenticate"); got != `Bearer realm="Resource Manager"` {
+			t.Errorf("API WWW-Authenticate = %q, want %q", got, `Bearer realm="Resource Manager"`)
+		}
+		var errResp model.ErrorResponse
+		if err := json.Unmarshal(apiW.Body.Bytes(), &errResp); err != nil || errResp.Error != "unauthorized" {
+			t.Errorf("API body = %q, want JSON unauthorized", apiW.Body.String())
+		}
+
+		webReq := httptest.NewRequest(http.MethodPost, "/ui/resources", nil)
+		webW := httptest.NewRecorder()
+		standalone.ServeHTTP(webW, webReq)
+		if webW.Code != http.StatusUnauthorized {
+			t.Fatalf("Web status = %d, want 401", webW.Code)
+		}
+		if got := webW.Header().Get("WWW-Authenticate"); got != "" {
+			t.Errorf("Web WWW-Authenticate = %q, want empty", got)
+		}
+		if ct := webW.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+			t.Errorf("Web Content-Type = %q, want text/plain", ct)
+		}
+	})
 }

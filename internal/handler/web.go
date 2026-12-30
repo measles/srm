@@ -19,10 +19,13 @@ import (
 	"resource-manager/internal/store"
 )
 
-//go:embed templates/index.html
+//go:embed templates/index.html templates/login.html
 var templateFS embed.FS
 
-var indexTemplate = template.Must(template.ParseFS(templateFS, "templates/index.html"))
+var (
+	indexTemplate = template.Must(template.ParseFS(templateFS, "templates/index.html"))
+	loginTemplate = template.Must(template.ParseFS(templateFS, "templates/login.html"))
+)
 
 type webResourceView struct {
 	Resource             model.Resource
@@ -40,7 +43,59 @@ type webPageData struct {
 	FlashErr  string
 }
 
+type loginPageData struct {
+	FlashMsg string
+	FlashErr string
+}
+
+func (h *Handler) webLoginPage(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if _, ok := auth.ResolveWebPrincipal(c, h.tokens); ok {
+		c.Redirect(http.StatusSeeOther, "/")
+		return
+	}
+
+	data := loginPageData{
+		FlashMsg: strings.TrimSpace(c.Query("msg")),
+		FlashErr: strings.TrimSpace(c.Query("err")),
+	}
+	var buf bytes.Buffer
+	if err := loginTemplate.Execute(&buf, data); err != nil {
+		c.Data(http.StatusInternalServerError, "text/plain; charset=utf-8", []byte("failed to render login page\n"))
+		return
+	}
+	c.Data(http.StatusOK, "text/html; charset=utf-8", buf.Bytes())
+}
+
+func (h *Handler) webLoginSubmit(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	username := c.PostForm("username")
+	password := c.PostForm("password")
+
+	principal, ok := h.tokens.Authenticate(username, password)
+	if !ok {
+		c.Redirect(http.StatusSeeOther, "/login?err="+url.QueryEscape("invalid username or password"))
+		return
+	}
+
+	pair, err := h.tokens.IssueTokenPair(principal)
+	if err != nil {
+		c.Redirect(http.StatusSeeOther, "/login?err="+url.QueryEscape("failed to issue session tokens"))
+		return
+	}
+
+	auth.SetAuthCookies(c, pair)
+	c.Redirect(http.StatusSeeOther, "/")
+}
+
+func (h *Handler) webLogout(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	auth.ClearAuthCookies(c)
+	c.Redirect(http.StatusSeeOther, "/login?msg="+url.QueryEscape("Signed out"))
+}
+
 func (h *Handler) webIndex(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	principal, ok := auth.FromContext(c)
 	if !ok {
 		c.Data(http.StatusUnauthorized, "text/plain; charset=utf-8", []byte("unauthorized\n"))

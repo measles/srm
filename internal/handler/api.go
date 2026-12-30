@@ -22,6 +22,69 @@ func (h *Handler) health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
+func (h *Handler) apiLogin(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+
+	var req model.LoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "invalid JSON payload"})
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "username and password are required"})
+		return
+	}
+
+	principal, ok := h.tokens.Authenticate(req.Username, req.Password)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, model.ErrorResponse{Error: "invalid credentials"})
+		return
+	}
+
+	pair, err := h.tokens.IssueTokenPair(principal)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.ErrorResponse{Error: "internal server error"})
+		return
+	}
+
+	c.JSON(http.StatusOK, model.TokenResponse{
+		AccessToken:      pair.AccessToken,
+		RefreshToken:     pair.RefreshToken,
+		TokenType:        "Bearer",
+		ExpiresIn:        pair.ExpiresIn,
+		RefreshExpiresIn: pair.RefreshExpiresIn,
+	})
+}
+
+func (h *Handler) apiRefresh(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+
+	var req model.RefreshRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "invalid JSON payload"})
+		return
+	}
+	rawToken := strings.TrimSpace(req.RefreshToken)
+	if rawToken == "" {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "refresh_token is required"})
+		return
+	}
+
+	_, pair, err := h.tokens.Refresh(rawToken)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, model.ErrorResponse{Error: "invalid or expired refresh token"})
+		return
+	}
+
+	c.JSON(http.StatusOK, model.TokenResponse{
+		AccessToken:      pair.AccessToken,
+		RefreshToken:     pair.RefreshToken,
+		TokenType:        "Bearer",
+		ExpiresIn:        pair.ExpiresIn,
+		RefreshExpiresIn: pair.RefreshExpiresIn,
+	})
+}
+
 func (h *Handler) listResources(c *gin.Context) {
 	resources, err := h.store.List(c.Request.Context())
 	if err != nil {

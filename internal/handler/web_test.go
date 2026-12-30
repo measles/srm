@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,10 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"resource-manager/internal/auth"
 	"resource-manager/internal/model"
 )
 
-func (e *testEnv) doForm(method, path string, form url.Values, username, password string) *httptest.ResponseRecorder {
+func (e *testEnv) doWeb(method, path string, form url.Values, cookies []*http.Cookie) *httptest.ResponseRecorder {
 	var body string
 	if form != nil {
 		body = form.Encode()
@@ -22,12 +24,40 @@ func (e *testEnv) doForm(method, path string, form url.Values, username, passwor
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	if username != "" || password != "" {
-		req.SetBasicAuth(username, password)
+	for _, ck := range cookies {
+		req.AddCookie(ck)
 	}
 	rec := httptest.NewRecorder()
 	e.router.ServeHTTP(rec, req)
 	return rec
+}
+
+func (e *testEnv) loginWeb(t *testing.T, username, password string) []*http.Cookie {
+	t.Helper()
+	rec := e.doWeb(http.MethodPost, "/login", url.Values{
+		"username": {username},
+		"password": {password},
+	}, nil)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login (%s) status = %d, want 303 (body=%q)", username, rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("POST /login (%s) Location = %q, want \"/\"", username, loc)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) < 2 {
+		t.Fatalf("POST /login (%s) set %d cookies, want 2", username, len(cookies))
+	}
+	return cookies
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
 }
 
 func assertRedirectWithParam(t *testing.T, rec *httptest.ResponseRecorder, wantParam string) string {
@@ -53,38 +83,207 @@ func assertRedirectWithParam(t *testing.T, rec *httptest.ResponseRecorder, wantP
 func TestWebRequiresAuthentication(t *testing.T) {
 	env := newTestEnv(t)
 
-	routes := []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/"},
-		{http.MethodPost, "/ui/resources"},
-		{http.MethodPost, "/ui/resources/1/edit"},
-		{http.MethodPost, "/ui/resources/1/delete"},
-		{http.MethodPost, "/ui/resources/1/book"},
-		{http.MethodPost, "/ui/resources/1/release"},
+	// Unauthenticated GET / redirects 303 /login and clears both cookies.
+	t.Run("missing cookies GET / redirects to /login", func(t *testing.T) {
+		rec := env.doWeb(http.MethodGet, "/", nil, nil)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("status = %d, want 303", rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "/login" {
+			t.Errorf("Location = %q, want /login", loc)
+		}
+		cookies := rec.Result().Cookies()
+		if ac := findCookie(cookies, auth.AccessCookieName); ac == nil || ac.MaxAge != -1 {
+			t.Errorf("expected cleared access cookie, got %+v", ac)
+		}
+		if rc := findCookie(cookies, auth.RefreshCookieName); rc == nil || rc.MaxAge != -1 {
+			t.Errorf("expected cleared refresh cookie, got %+v", rc)
+		}
+	})
+
+	// Obsolete HTTP Basic Auth on GET / is ignored and redirected to /login.
+	t.Run("Basic auth header on GET / redirects to /login", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(apiAdminUser+":"+apiAdminPass)))
+		rec := httptest.NewRecorder()
+		env.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+			t.Fatalf("status=%d location=%q, want 303 /login", rec.Code, rec.Header().Get("Location"))
+		}
+	})
+
+	// Unauthenticated POST /ui/* returns 401 Unauthorized (text/plain).
+	postRoutes := []string{
+		"/ui/logout",
+		"/ui/resources",
+		"/ui/resources/1/edit",
+		"/ui/resources/1/delete",
+		"/ui/resources/1/book",
+		"/ui/resources/1/release",
+	}
+	badCookies := []*http.Cookie{
+		{Name: auth.AccessCookieName, Value: "invalid.access.token"},
+		{Name: auth.RefreshCookieName, Value: "invalid.refresh.token"},
 	}
 
-	for _, rt := range routes {
-		t.Run("missing auth "+rt.method+" "+rt.path, func(t *testing.T) {
-			rec := env.doForm(rt.method, rt.path, nil, "", "")
+	for _, path := range postRoutes {
+		t.Run("missing cookies POST "+path, func(t *testing.T) {
+			rec := env.doWeb(http.MethodPost, path, nil, nil)
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401", rec.Code)
-			}
-			if rec.Header().Get("WWW-Authenticate") == "" {
-				t.Error("missing WWW-Authenticate header")
 			}
 			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 				t.Errorf("Content-Type = %q, want text/plain", ct)
 			}
 		})
 
-		t.Run("wrong auth "+rt.method+" "+rt.path, func(t *testing.T) {
-			rec := env.doForm(rt.method, rt.path, nil, apiUserUser, "bad-password")
+		t.Run("invalid cookies POST "+path, func(t *testing.T) {
+			rec := env.doWeb(http.MethodPost, path, nil, badCookies)
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401", rec.Code)
 			}
 		})
+	}
+}
+
+func TestWebLoginLogoutAndSlidingRenewal(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. GET /login renders embedded HTML login form with Cache-Control: no-store and no external CDNs.
+	loginPageRec := env.doWeb(http.MethodGet, "/login", nil, nil)
+	if loginPageRec.Code != http.StatusOK {
+		t.Fatalf("GET /login status = %d, want 200", loginPageRec.Code)
+	}
+	if got := loginPageRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET /login Cache-Control = %q, want no-store", got)
+	}
+	if ct := loginPageRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /login Content-Type = %q, want text/html", ct)
+	}
+	loginHTML := loginPageRec.Body.String()
+	if !strings.Contains(loginHTML, "<style>") || !strings.Contains(loginHTML, `action="/login"`) {
+		t.Errorf("GET /login missing embedded style or form action")
+	}
+	if strings.Contains(loginHTML, "http://") || strings.Contains(loginHTML, "https://") {
+		t.Errorf("GET /login must not reference external CDN URLs (NFR-4)")
+	}
+
+	// 2. GET /login escapes XSS payloads in ?msg= and ?err=.
+	xssPath := "/login?msg=" + url.QueryEscape(`<script>alert("m")</script>`) + "&err=" + url.QueryEscape(`<img src=x onerror=alert("e")>`)
+	xssRec := env.doWeb(http.MethodGet, xssPath, nil, nil)
+	if xssRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", xssPath, xssRec.Code)
+	}
+	if strings.Contains(xssRec.Body.String(), "<script>") || strings.Contains(xssRec.Body.String(), "<img src=x") {
+		t.Fatalf("XSS payload not escaped on /login")
+	}
+	if !strings.Contains(xssRec.Body.String(), "&lt;script&gt;alert(&#34;m&#34;)&lt;/script&gt;") ||
+		!strings.Contains(xssRec.Body.String(), "&lt;img src=x onerror=alert(&#34;e&#34;)&gt;") {
+		t.Errorf("expected HTML-escaped flash banners on /login")
+	}
+
+	// 3. POST /login with invalid credentials redirects 303 /login?err=... without setting cookies or leaking password.
+	badPass := "SUPER-WRONG-PASS-999"
+	badLoginRec := env.doWeb(http.MethodPost, "/login", url.Values{
+		"username": {apiUserUser},
+		"password": {badPass},
+	}, nil)
+	if badLoginRec.Code != http.StatusSeeOther {
+		t.Fatalf("invalid POST /login status = %d, want 303", badLoginRec.Code)
+	}
+	if got := badLoginRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("invalid POST /login Cache-Control = %q, want no-store", got)
+	}
+	badLoc := badLoginRec.Header().Get("Location")
+	if !strings.HasPrefix(badLoc, "/login?err=") {
+		t.Errorf("invalid POST /login Location = %q, want /login?err=...", badLoc)
+	}
+	if strings.Contains(badLoc, badPass) {
+		t.Errorf("invalid POST /login redirect leaked password: %q", badLoc)
+	}
+	if len(badLoginRec.Result().Cookies()) != 0 {
+		t.Errorf("invalid POST /login must not set auth cookies")
+	}
+
+	// 4. POST /login with valid credentials sets both HttpOnly SameSite=Lax JWT cookies and redirects 303 /.
+	goodLoginRec := env.doWeb(http.MethodPost, "/login", url.Values{
+		"username": {apiUserUser},
+		"password": {apiUserPass},
+	}, nil)
+	if goodLoginRec.Code != http.StatusSeeOther || goodLoginRec.Header().Get("Location") != "/" {
+		t.Fatalf("valid POST /login status=%d loc=%q, want 303 /", goodLoginRec.Code, goodLoginRec.Header().Get("Location"))
+	}
+	if got := goodLoginRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("valid POST /login Cache-Control = %q, want no-store", got)
+	}
+	initialCookies := goodLoginRec.Result().Cookies()
+	ac := findCookie(initialCookies, auth.AccessCookieName)
+	rc := findCookie(initialCookies, auth.RefreshCookieName)
+	if ac == nil || !ac.HttpOnly || ac.SameSite != http.SameSiteLaxMode || ac.Path != "/" || ac.MaxAge != 900 {
+		t.Fatalf("unexpected access cookie after login: %+v", ac)
+	}
+	if rc == nil || !rc.HttpOnly || rc.SameSite != http.SameSiteLaxMode || rc.Path != "/" || rc.MaxAge != 7200 {
+		t.Fatalf("unexpected refresh cookie after login: %+v", rc)
+	}
+
+	// 5. GET /login while already authenticated redirects 303 /.
+	alreadyLoggedRec := env.doWeb(http.MethodGet, "/login", nil, initialCookies)
+	if alreadyLoggedRec.Code != http.StatusSeeOther || alreadyLoggedRec.Header().Get("Location") != "/" {
+		t.Fatalf("authenticated GET /login status=%d loc=%q, want 303 /", alreadyLoggedRec.Code, alreadyLoggedRec.Header().Get("Location"))
+	}
+
+	// 6. Transparent sliding renewal: advance +16m (access cookie expired, refresh cookie valid).
+	env.clock.Advance(16 * time.Minute)
+	renewRec := env.doWeb(http.MethodGet, "/", nil, initialCookies)
+	if renewRec.Code != http.StatusOK {
+		t.Fatalf("GET / after +16m (sliding renewal) status = %d, want 200", renewRec.Code)
+	}
+	renewedCookies := renewRec.Result().Cookies()
+	newAC := findCookie(renewedCookies, auth.AccessCookieName)
+	newRC := findCookie(renewedCookies, auth.RefreshCookieName)
+	if newAC == nil || newRC == nil {
+		t.Fatalf("expected renewed access & refresh Set-Cookie headers, got %+v", renewedCookies)
+	}
+	if newAC.Value == ac.Value || newRC.Value == rc.Value {
+		t.Errorf("expected fresh access and sliding refresh cookie values on renewal")
+	}
+
+	// Advance +1h50m (t0 + 2h06m): initial cookies are expired (>2h), renewed cookies still work (sliding +2h from +16m)!
+	env.clock.Advance(1*time.Hour + 50*time.Minute)
+	expiredRec := env.doWeb(http.MethodGet, "/", nil, initialCookies)
+	if expiredRec.Code != http.StatusSeeOther || expiredRec.Header().Get("Location") != "/login" {
+		t.Fatalf("expired initial refresh cookie status=%d loc=%q, want 303 /login", expiredRec.Code, expiredRec.Header().Get("Location"))
+	}
+	if cleared := findCookie(expiredRec.Result().Cookies(), auth.RefreshCookieName); cleared == nil || cleared.MaxAge != -1 {
+		t.Errorf("expected expired refresh cookie to be cleared with MaxAge=-1, got %+v", cleared)
+	}
+
+	stillValidRec := env.doWeb(http.MethodGet, "/", nil, renewedCookies)
+	if stillValidRec.Code != http.StatusOK {
+		t.Fatalf("sliding renewed cookies at t0+2h06m status = %d, want 200", stillValidRec.Code)
+	}
+	latestCookies := stillValidRec.Result().Cookies()
+	if len(latestCookies) == 0 {
+		latestCookies = renewedCookies
+	}
+
+	// 7. POST /ui/logout clears both cookies and redirects 303 /login?msg=Signed+out.
+	logoutRec := env.doWeb(http.MethodPost, "/ui/logout", nil, latestCookies)
+	if logoutRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /ui/logout status = %d, want 303", logoutRec.Code)
+	}
+	if got := logoutRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("POST /ui/logout Cache-Control = %q, want no-store", got)
+	}
+	if loc := logoutRec.Header().Get("Location"); loc != "/login?msg=Signed+out" {
+		t.Errorf("POST /ui/logout Location = %q, want /login?msg=Signed+out", loc)
+	}
+	logoutCookies := logoutRec.Result().Cookies()
+	if c := findCookie(logoutCookies, auth.AccessCookieName); c == nil || c.MaxAge != -1 || c.Value != "" {
+		t.Errorf("logout did not clear access cookie: %+v", c)
+	}
+	if c := findCookie(logoutCookies, auth.RefreshCookieName); c == nil || c.MaxAge != -1 || c.Value != "" {
+		t.Errorf("logout did not clear refresh cookie: %+v", c)
 	}
 }
 
@@ -118,10 +317,17 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	env.clock.Advance(15 * time.Minute)
 	wantUserUntil := tStart.Add(2 * time.Hour).UTC().Format(time.RFC3339)
 
-	// Admin view: sees embedded CSS, zero external CDNs, admin badge, Add/Edit/Delete, Force Release on user's booking.
-	adminRec := env.doForm(http.MethodGet, "/", nil, apiAdminUser, apiAdminPass)
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
+
+	// Admin view: sees embedded CSS, zero external CDNs, admin badge, Log off button (no JSON API link),
+	// Add/Edit/Delete, Force Release on user's booking.
+	adminRec := env.doWeb(http.MethodGet, "/", nil, adminCookies)
 	if adminRec.Code != http.StatusOK {
 		t.Fatalf("admin GET / status = %d, want 200", adminRec.Code)
+	}
+	if got := adminRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET / Cache-Control = %q, want no-store", got)
 	}
 	if ct := adminRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Errorf("Content-Type = %q, want text/html", ct)
@@ -134,9 +340,14 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	if strings.Contains(adminHTML, "http://") || strings.Contains(adminHTML, "https://") {
 		t.Error("rendered HTML must not reference external CDN URLs (NFR-4)")
 	}
+	if strings.Contains(adminHTML, "JSON API") || strings.Contains(adminHTML, `href="/api/v1/resources"`) {
+		t.Error("dashboard must not contain obsolete JSON API link")
+	}
 	for _, want := range []string{
 		"Signed in as <strong>admin</strong>",
 		"badge-admin",
+		`action="/ui/logout"`,
+		">Log off</button>",
 		"Add Resource",
 		`action="/ui/resources"`,
 		fmt.Sprintf(`action="/ui/resources/%d/edit"`, rAvail.ID),
@@ -155,8 +366,8 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 		}
 	}
 
-	// User view: sees user badge, Book on available, Release on own booking, NO Force Release, NO admin forms.
-	userRec := env.doForm(http.MethodGet, "/", nil, apiUserUser, apiUserPass)
+	// User view: sees user badge, Log off button, Book on available, Release on own booking, NO Force Release, NO admin forms.
+	userRec := env.doWeb(http.MethodGet, "/", nil, userCookies)
 	if userRec.Code != http.StatusOK {
 		t.Fatalf("user GET / status = %d, want 200", userRec.Code)
 	}
@@ -165,6 +376,8 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	for _, want := range []string{
 		"Signed in as <strong>user</strong>",
 		"badge-user",
+		`action="/ui/logout"`,
+		">Log off</button>",
 		fmt.Sprintf(`action="/ui/resources/%d/book"`, rAvail.ID),
 		fmt.Sprintf(`action="/ui/resources/%d/release"`, rUserBooked.ID),
 		wantUserUntil,
@@ -176,6 +389,7 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	}
 
 	for _, forbidden := range []string{
+		"JSON API",
 		"Add Resource",
 		`action="/ui/resources"`,
 		"/edit\"",
@@ -188,9 +402,10 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 		}
 	}
 
-	// Advance clock past both leases -> GET / shows all resources available with Book forms.
+	// Advance clock past both leases -> re-authenticate and GET / shows all resources available with Book forms.
 	env.clock.Advance(2 * time.Hour)
-	expiredHTML := env.doForm(http.MethodGet, "/", nil, apiUserUser, apiUserPass).Body.String()
+	userCookies = env.loginWeb(t, apiUserUser, apiUserPass)
+	expiredHTML := env.doWeb(http.MethodGet, "/", nil, userCookies).Body.String()
 	if strings.Contains(expiredHTML, `<span class="badge badge-booked">booked</span>`) || strings.Contains(expiredHTML, "Booked by <strong>") {
 		t.Error("expected expired bookings to render as available after clock advance")
 	}
@@ -212,44 +427,49 @@ func TestWebXSSEscaping(t *testing.T) {
 	xssErr := `<script>alert("err")</script>`
 	path := "/?msg=" + url.QueryEscape(xssMsg) + "&err=" + url.QueryEscape(xssErr)
 
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
+
 	// Test as admin (which also renders value="{{.Resource.Name}}" and value="{{.Resource.Description}}" in Edit forms).
-	for _, creds := range [][2]string{{apiAdminUser, apiAdminPass}, {apiUserUser, apiUserPass}} {
-		rec := env.doForm(http.MethodGet, path, nil, creds[0], creds[1])
+	for role, cookies := range map[string][]*http.Cookie{"admin": adminCookies, "user": userCookies} {
+		rec := env.doWeb(http.MethodGet, path, nil, cookies)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s (%s) status = %d, want 200", path, creds[0], rec.Code)
+			t.Fatalf("GET %s (%s) status = %d, want 200", path, role, rec.Code)
 		}
 		body := rec.Body.String()
 
 		if strings.Contains(body, "<script>") || strings.Contains(body, "<img src=x") {
-			t.Fatalf("XSS payload was not escaped for %s in HTML response", creds[0])
+			t.Fatalf("XSS payload was not escaped for %s in HTML response", role)
 		}
 		if !strings.Contains(body, "&lt;script&gt;alert(&#34;name&#34;)&lt;/script&gt;") {
-			t.Errorf("expected HTML-escaped resource name for %s", creds[0])
+			t.Errorf("expected HTML-escaped resource name for %s", role)
 		}
 		if !strings.Contains(body, "&lt;img src=x onerror=alert(&#34;desc&#34;)&gt;") {
-			t.Errorf("expected HTML-escaped resource description for %s", creds[0])
+			t.Errorf("expected HTML-escaped resource description for %s", role)
 		}
 		if !strings.Contains(body, "&lt;script&gt;alert(&#34;msg&#34;)&lt;/script&gt;") {
-			t.Errorf("expected HTML-escaped flash msg for %s", creds[0])
+			t.Errorf("expected HTML-escaped flash msg for %s", role)
 		}
 		if !strings.Contains(body, "&lt;script&gt;alert(&#34;err&#34;)&lt;/script&gt;") {
-			t.Errorf("expected HTML-escaped flash err for %s", creds[0])
+			t.Errorf("expected HTML-escaped flash err for %s", role)
 		}
 	}
 }
 
 func TestWebPRGAdminCRUDAndUserGuards(t *testing.T) {
 	env := newTestEnv(t)
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
 
 	// Admin creates resource -> 303 /?msg=...
-	createRec := env.doForm(http.MethodPost, "/ui/resources", url.Values{
+	createRec := env.doWeb(http.MethodPost, "/ui/resources", url.Values{
 		"name":        {"Staging Runner 1"},
 		"description": {"Lab rack 1"},
-	}, apiAdminUser, apiAdminPass)
+	}, adminCookies)
 	loc := assertRedirectWithParam(t, createRec, "msg")
 
 	// Follow PRG redirect -> flash banner and new resource visible.
-	page := env.doForm(http.MethodGet, loc, nil, apiAdminUser, apiAdminPass)
+	page := env.doWeb(http.MethodGet, loc, nil, adminCookies)
 	if page.Code != http.StatusOK {
 		t.Fatalf("GET %s status = %d, want 200", loc, page.Code)
 	}
@@ -258,8 +478,8 @@ func TestWebPRGAdminCRUDAndUserGuards(t *testing.T) {
 	}
 
 	// Empty name & duplicate name -> 303 /?err=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, "/ui/resources", url.Values{"name": {"   "}}, apiAdminUser, apiAdminPass), "err")
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, "/ui/resources", url.Values{"name": {"Staging Runner 1"}}, apiAdminUser, apiAdminPass), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources", url.Values{"name": {"   "}}, adminCookies), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources", url.Values{"name": {"Staging Runner 1"}}, adminCookies), "err")
 
 	list, err := env.store.List(context.Background())
 	if err != nil || len(list) != 1 {
@@ -276,28 +496,28 @@ func TestWebPRGAdminCRUDAndUserGuards(t *testing.T) {
 		{fmt.Sprintf("/ui/resources/%d/edit", id), url.Values{"name": {"Hacked"}}},
 		{fmt.Sprintf("/ui/resources/%d/delete", id), nil},
 	} {
-		rec := env.doForm(http.MethodPost, ep.path, ep.form, apiUserUser, apiUserPass)
+		rec := env.doWeb(http.MethodPost, ep.path, ep.form, userCookies)
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("user POST %s status = %d, want 403", ep.path, rec.Code)
 		}
 	}
 
 	// Admin edits resource -> 303 /?msg=...
-	editLoc := assertRedirectWithParam(t, env.doForm(http.MethodPost, fmt.Sprintf("/ui/resources/%d/edit", id), url.Values{
+	editLoc := assertRedirectWithParam(t, env.doWeb(http.MethodPost, fmt.Sprintf("/ui/resources/%d/edit", id), url.Values{
 		"name":        {"Staging Runner 1B"},
 		"description": {"Lab rack 2"},
-	}, apiAdminUser, apiAdminPass), "msg")
-	editPage := env.doForm(http.MethodGet, editLoc, nil, apiAdminUser, apiAdminPass)
+	}, adminCookies), "msg")
+	editPage := env.doWeb(http.MethodGet, editLoc, nil, adminCookies)
 	if !strings.Contains(editPage.Body.String(), "Staging Runner 1B") || !strings.Contains(editPage.Body.String(), "Lab rack 2") {
 		t.Error("updated resource metadata not visible after PRG edit")
 	}
 
 	// Invalid edit inputs -> 303 /?err=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, fmt.Sprintf("/ui/resources/%d/edit", id), url.Values{"name": {""}}, apiAdminUser, apiAdminPass), "err")
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, "/ui/resources/abc/edit", url.Values{"name": {"Ok"}}, apiAdminUser, apiAdminPass), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, fmt.Sprintf("/ui/resources/%d/edit", id), url.Values{"name": {""}}, adminCookies), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, "/ui/resources/abc/edit", url.Values{"name": {"Ok"}}, adminCookies), "err")
 
 	// Admin deletes available resource -> 303 /?msg=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, fmt.Sprintf("/ui/resources/%d/delete", id), nil, apiAdminUser, apiAdminPass), "msg")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, fmt.Sprintf("/ui/resources/%d/delete", id), nil, adminCookies), "msg")
 	remaining, err := env.store.List(context.Background())
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 resources after delete, got %d (err=%v)", len(remaining), err)
@@ -307,6 +527,8 @@ func TestWebPRGAdminCRUDAndUserGuards(t *testing.T) {
 func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
 
 	res, err := env.store.Create(ctx, "Lab Switch 1", "Core")
 	if err != nil {
@@ -319,14 +541,14 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 
 	// Invalid duration -> 303 /?err=...
 	for _, badDur := range []string{"", "0s", "-1h", "1d0", "notaduration"} {
-		assertRedirectWithParam(t, env.doForm(http.MethodPost, bookPath, url.Values{"duration": {badDur}}, apiUserUser, apiUserPass), "err")
+		assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {badDur}}, userCookies), "err")
 	}
 
 	// User books with spoofed booked_by form field -> 303 /?msg=..., booked_by MUST be "user".
-	bookLoc := assertRedirectWithParam(t, env.doForm(http.MethodPost, bookPath, url.Values{
+	bookLoc := assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{
 		"duration":  {"2h"},
 		"booked_by": {"admin"},
-	}, apiUserUser, apiUserPass), "msg")
+	}, userCookies), "msg")
 	got, err := env.store.Get(ctx, res.ID)
 	if err != nil {
 		t.Fatalf("Get() error: %v", err)
@@ -334,19 +556,19 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	if got.State != model.StateBooked || got.Booking == nil || got.Booking.BookedBy != apiUserUser {
 		t.Fatalf("after UI book got %+v, want booked by %q", got, apiUserUser)
 	}
-	bookPage := env.doForm(http.MethodGet, bookLoc, nil, apiUserUser, apiUserPass).Body.String()
+	bookPage := env.doWeb(http.MethodGet, bookLoc, nil, userCookies).Body.String()
 	if !strings.Contains(bookPage, "Booked by <strong>user</strong>") || !strings.Contains(bookPage, "2h0m0s left") {
 		t.Errorf("booked UI page missing expected lease details")
 	}
 
 	// Double-booking via UI -> 303 /?err=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, bookPath, url.Values{"duration": {"30m"}}, apiAdminUser, apiAdminPass), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {"30m"}}, adminCookies), "err")
 
 	// Admin can edit metadata while booked -> 303 /?msg=..., active booking preserved.
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, editPath, url.Values{
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, editPath, url.Values{
 		"name":        {"Lab Switch 1 (Booked)"},
 		"description": {"Still active"},
-	}, apiAdminUser, apiAdminPass), "msg")
+	}, adminCookies), "msg")
 	afterEdit, err := env.store.Get(ctx, res.ID)
 	if err != nil {
 		t.Fatalf("Get() after edit error: %v", err)
@@ -356,8 +578,8 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	}
 
 	// Admin delete while booked -> 303 /?err=... and resource remains intact.
-	errLoc := assertRedirectWithParam(t, env.doForm(http.MethodPost, deletePath, nil, apiAdminUser, apiAdminPass), "err")
-	errPage := env.doForm(http.MethodGet, errLoc, nil, apiAdminUser, apiAdminPass).Body.String()
+	errLoc := assertRedirectWithParam(t, env.doWeb(http.MethodPost, deletePath, nil, adminCookies), "err")
+	errPage := env.doWeb(http.MethodGet, errLoc, nil, adminCookies).Body.String()
 	if !strings.Contains(errPage, "flash-err") {
 		t.Error("expected flash-err banner after blocked delete")
 	}
@@ -366,15 +588,15 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	}
 
 	// Admin force-releases user's booking -> 303 /?msg=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, releasePath, nil, apiAdminUser, apiAdminPass), "msg")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, adminCookies), "msg")
 	afterForce, err := env.store.Get(ctx, res.ID)
 	if err != nil || afterForce.State != model.StateAvailable {
 		t.Fatalf("after admin force-release got %+v (err=%v), want available", afterForce, err)
 	}
 
 	// Admin books resource; non-admin user trying to release gets 403 Forbidden and booking stays intact.
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, bookPath, url.Values{"duration": {"1h"}}, apiAdminUser, apiAdminPass), "msg")
-	forbidRec := env.doForm(http.MethodPost, releasePath, nil, apiUserUser, apiUserPass)
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {"1h"}}, adminCookies), "msg")
+	forbidRec := env.doWeb(http.MethodPost, releasePath, nil, userCookies)
 	if forbidRec.Code != http.StatusForbidden {
 		t.Fatalf("user release admin booking status = %d, want 403", forbidRec.Code)
 	}
@@ -384,12 +606,12 @@ func TestWebPRGBookingReleaseAndBookedDeleteGuard(t *testing.T) {
 	}
 
 	// Admin releases own booking -> 303 /?msg=...; releasing again while available -> 303 /?err=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, releasePath, nil, apiAdminUser, apiAdminPass), "msg")
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, releasePath, nil, apiAdminUser, apiAdminPass), "err")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, adminCookies), "msg")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, adminCookies), "err")
 
 	// User books and releases own booking -> 303 /?msg=...
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, bookPath, url.Values{"duration": {"30m"}}, apiUserUser, apiUserPass), "msg")
-	assertRedirectWithParam(t, env.doForm(http.MethodPost, releasePath, nil, apiUserUser, apiUserPass), "msg")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {"30m"}}, userCookies), "msg")
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, userCookies), "msg")
 	finalState, err := env.store.Get(ctx, res.ID)
 	if err != nil || finalState.State != model.StateAvailable {
 		t.Fatalf("after owner release got %+v (err=%v), want available", finalState, err)

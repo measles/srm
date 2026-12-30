@@ -4,36 +4,45 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"resource-manager/internal/auth"
-	"resource-manager/internal/config"
 	"resource-manager/internal/store"
 )
 
-// Handler bundles HTTP handlers backed by SQLiteStore.
+// Handler bundles HTTP handlers backed by SQLiteStore and stateless JWT TokenManager.
 type Handler struct {
-	store *store.SQLiteStore
+	store  *store.SQLiteStore
+	tokens *auth.TokenManager
 }
 
-// NewRouter constructs the Gin engine wiring public health, authenticated HTML Web UI,
-// and authenticated JSON REST API routes.
-func NewRouter(s *store.SQLiteStore, authCfg config.AuthConfig) *gin.Engine {
+// NewRouter constructs the Gin engine wiring public health/login/token routes,
+// cookie-JWT protected HTML Web UI routes, and Bearer-JWT protected JSON REST API routes.
+func NewRouter(s *store.SQLiteStore, tm *auth.TokenManager) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	if gin.Mode() != gin.TestMode {
 		r.Use(gin.Logger())
 	}
 
-	h := &Handler{store: s}
-	basicAuth := auth.Middleware(authCfg)
+	h := &Handler{
+		store:  s,
+		tokens: tm,
+	}
+	webAuth := auth.WebMiddleware(tm)
+	apiAuth := auth.APIMiddleware(tm)
 	requireAdmin := auth.RequireAdmin()
 
-	// Public liveness + SQLite connectivity endpoint.
+	// Public endpoints.
 	r.GET("/health", h.health)
+	r.GET("/login", h.webLoginPage)
+	r.POST("/login", h.webLoginSubmit)
+	r.POST("/api/v1/auth/login", h.apiLogin)
+	r.POST("/api/v1/auth/refresh", h.apiRefresh)
 
-	// Authenticated server-rendered HTML Web UI.
+	// Authenticated server-rendered HTML Web UI (HttpOnly JWT cookies + sliding renewal).
 	web := r.Group("")
-	web.Use(basicAuth)
+	web.Use(webAuth)
 	{
 		web.GET("/", h.webIndex)
+		web.POST("/ui/logout", h.webLogout)
 
 		ui := web.Group("/ui/resources")
 		ui.POST("/:id/book", h.webBookResource)
@@ -48,9 +57,9 @@ func NewRouter(s *store.SQLiteStore, authCfg config.AuthConfig) *gin.Engine {
 		}
 	}
 
-	// Authenticated JSON REST API.
+	// Authenticated JSON REST API (Authorization: Bearer <access_token>).
 	api := r.Group("/api/v1")
-	api.Use(basicAuth)
+	api.Use(apiAuth)
 	{
 		resources := api.Group("/resources")
 		resources.GET("", h.listResources)

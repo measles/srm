@@ -234,7 +234,8 @@ func (tm *TokenManager) verify(rawToken string, key []byte, expectedUse string) 
 		return Principal{}, ErrInvalidToken
 	}
 
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	strictRawURL := base64.RawURLEncoding.Strict()
+	sig, err := strictRawURL.DecodeString(parts[2])
 	if err != nil {
 		return Principal{}, ErrInvalidToken
 	}
@@ -245,7 +246,7 @@ func (tm *TokenManager) verify(rawToken string, key []byte, expectedUse string) 
 		return Principal{}, ErrInvalidToken
 	}
 
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	headerBytes, err := strictRawURL.DecodeString(parts[0])
 	if err != nil {
 		return Principal{}, ErrInvalidToken
 	}
@@ -257,7 +258,7 @@ func (tm *TokenManager) verify(rawToken string, key []byte, expectedUse string) 
 		return Principal{}, ErrInvalidToken
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := strictRawURL.DecodeString(parts[1])
 	if err != nil {
 		return Principal{}, ErrInvalidToken
 	}
@@ -292,6 +293,15 @@ func (tm *TokenManager) verify(rawToken string, key []byte, expectedUse string) 
 		return Principal{}, ErrInvalidToken
 	}
 	return p, nil
+}
+
+func matchCredentials(user, pass string, expected config.Credentials) bool {
+	if expected.Username == "" || expected.Password == "" {
+		return false
+	}
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(expected.Username))
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(expected.Password))
+	return (userOK & passOK) == 1
 }
 
 func (tm *TokenManager) isKnownPrincipal(p Principal) bool {

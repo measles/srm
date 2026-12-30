@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"resource-manager/internal/auth"
 	"resource-manager/internal/config"
 	"resource-manager/internal/model"
 )
@@ -81,34 +83,57 @@ func startTestServer(t *testing.T, cfg config.Config) (baseURL string, stop func
 	return "http://" + addr, stopFn
 }
 
-func doHTTP(t *testing.T, client *http.Client, method, url, body, user, pass string) (int, http.Header, []byte) {
+func doHTTP(t *testing.T, client *http.Client, method, rawURL, contentType, body, bearerToken string, cookies []*http.Cookie) (int, http.Header, []*http.Cookie, []byte) {
 	t.Helper()
 	var bodyReader io.Reader
 	if body != "" {
 		bodyReader = bytes.NewBufferString(body)
 	}
-	req, err := http.NewRequest(method, url, bodyReader)
+	req, err := http.NewRequest(method, rawURL, bodyReader)
 	if err != nil {
-		t.Fatalf("NewRequest(%s %s): %v", method, url, err)
+		t.Fatalf("NewRequest(%s %s): %v", method, rawURL, err)
 	}
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
-	if user != "" || pass != "" {
-		req.SetBasicAuth(user, pass)
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	for _, ck := range cookies {
+		req.AddCookie(ck)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("client.Do(%s %s): %v", method, url, err)
+		t.Fatalf("client.Do(%s %s): %v", method, rawURL, err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("read body(%s %s): %v", method, url, err)
+		t.Fatalf("read body(%s %s): %v", method, rawURL, err)
 	}
-	return resp.StatusCode, resp.Header, data
+	return resp.StatusCode, resp.Header, resp.Cookies(), data
+}
+
+func apiLoginE2E(t *testing.T, client *http.Client, baseURL, username, password string) model.TokenResponse {
+	t.Helper()
+	payload, err := json.Marshal(model.LoginRequest{Username: username, Password: password})
+	if err != nil {
+		t.Fatalf("marshal login payload: %v", err)
+	}
+	code, _, _, body := doHTTP(t, client, http.MethodPost, baseURL+"/api/v1/auth/login", "application/json", string(payload), "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/login (%s) status = %d, want 200 (body=%q)", username, code, string(body))
+	}
+	var tok model.TokenResponse
+	if err := json.Unmarshal(body, &tok); err != nil {
+		t.Fatalf("unmarshal TokenResponse: %v", err)
+	}
+	if tok.AccessToken == "" || tok.RefreshToken == "" || tok.TokenType != "Bearer" {
+		t.Fatalf("unexpected TokenResponse: %+v", tok)
+	}
+	return tok
 }
 
 func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
@@ -117,13 +142,16 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	// --- Server Instance 1 ---
 	baseURL1, stop1 := startTestServer(t, cfg)
 
 	// 1. Public GET /health -> 200 {"status":"ok"}
-	code, _, body := doHTTP(t, client, http.MethodGet, baseURL1+"/health", "", "", "")
+	code, _, _, body := doHTTP(t, client, http.MethodGet, baseURL1+"/health", "", "", "", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /health status = %d, want 200 (body=%q)", code, string(body))
 	}
@@ -131,27 +159,25 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Errorf("GET /health body = %q, want status ok", string(body))
 	}
 
-	// 2. GET / unauthenticated -> 401; authenticated -> 200 text/html
-	code, _, _ = doHTTP(t, client, http.MethodGet, baseURL1+"/", "", "", "")
-	if code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET / status = %d, want 401", code)
+	// 2. Unauthenticated GET / -> 303 /login; unauthenticated GET /api/v1/resources -> 401
+	code, hdr, _, _ := doHTTP(t, client, http.MethodGet, baseURL1+"/", "", "", "", nil)
+	if code != http.StatusSeeOther || hdr.Get("Location") != "/login" {
+		t.Fatalf("unauthenticated GET / status=%d location=%q, want 303 /login", code, hdr.Get("Location"))
 	}
-	code, hdr, body := doHTTP(t, client, http.MethodGet, baseURL1+"/", "", cfg.Auth.User.Username, cfg.Auth.User.Password)
-	if code != http.StatusOK {
-		t.Fatalf("authenticated GET / status = %d, want 200", code)
-	}
-	if ct := hdr.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-		t.Errorf("GET / Content-Type = %q, want text/html", ct)
-	}
-	if !strings.Contains(string(body), "Resource Manager") {
-		t.Errorf("GET / HTML missing title")
+	code, hdr, _, _ = doHTTP(t, client, http.MethodGet, baseURL1+"/api/v1/resources", "", "", "", nil)
+	if code != http.StatusUnauthorized || hdr.Get("WWW-Authenticate") != `Bearer realm="Resource Manager"` {
+		t.Fatalf("unauthenticated GET /api/v1/resources status=%d www-auth=%q, want 401 Bearer", code, hdr.Get("WWW-Authenticate"))
 	}
 
-	// 3. Admin creates resource -> 201
-	code, _, body = doHTTP(
+	// 3. Mint stateless JWT pairs via POST /api/v1/auth/login on Instance 1.
+	adminTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.Admin.Username, cfg.Auth.Admin.Password)
+	userTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.User.Username, cfg.Auth.User.Password)
+
+	// 4. Admin creates resource using Bearer JWT -> 201
+	code, _, _, body = doHTTP(
 		t, client, http.MethodPost, baseURL1+"/api/v1/resources",
-		`{"name":"Rack Server 1","description":"Persistent e2e runner"}`,
-		cfg.Auth.Admin.Username, cfg.Auth.Admin.Password,
+		"application/json", `{"name":"Rack Server 1","description":"Persistent e2e runner"}`,
+		adminTokens.AccessToken, nil,
 	)
 	if code != http.StatusCreated {
 		t.Fatalf("POST /api/v1/resources status = %d, want 201 (body=%q)", code, string(body))
@@ -164,12 +190,12 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("unexpected created resource: %+v", created)
 	}
 
-	// 4. User books resource -> 200
+	// 5. User books resource using Bearer JWT -> 200
 	bookURL := fmt.Sprintf("%s/api/v1/resources/%d/book", baseURL1, created.ID)
-	code, _, body = doHTTP(
+	code, _, _, body = doHTTP(
 		t, client, http.MethodPost, bookURL,
-		`{"duration":"2h"}`,
-		cfg.Auth.User.Username, cfg.Auth.User.Password,
+		"application/json", `{"duration":"2h"}`,
+		userTokens.AccessToken, nil,
 	)
 	if code != http.StatusOK {
 		t.Fatalf("POST /book status = %d, want 200 (body=%q)", code, string(body))
@@ -182,23 +208,24 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("unexpected booked resource: %+v", booked)
 	}
 
-	// 5. Graceful shutdown of Instance 1
+	// 6. Graceful shutdown of Instance 1
 	stop1()
 
-	// --- Server Instance 2 (same SQLite file) ---
+	// --- Server Instance 2 (same SQLite file & jwt_secret) ---
 	baseURL2, stop2 := startTestServer(t, cfg)
 	defer stop2()
 
 	// Health check on restarted instance
-	code, _, _ = doHTTP(t, client, http.MethodGet, baseURL2+"/health", "", "", "")
+	code, _, _, _ = doHTTP(t, client, http.MethodGet, baseURL2+"/health", "", "", "", nil)
 	if code != http.StatusOK {
 		t.Fatalf("restarted GET /health status = %d, want 200", code)
 	}
 
-	// Verify created & booked resource persisted verbatim across restart via JSON API
-	code, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/api/v1/resources", "", cfg.Auth.User.Username, cfg.Auth.User.Password)
+	// 7. Stateless JWT minted by Instance 1 STILL works across restart on Instance 2,
+	// and persisted resource + booking are returned verbatim!
+	code, _, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/api/v1/resources", "", "", userTokens.AccessToken, nil)
 	if code != http.StatusOK {
-		t.Fatalf("restarted GET /api/v1/resources status = %d, want 200", code)
+		t.Fatalf("restarted GET /api/v1/resources with pre-restart JWT status = %d, want 200 (body=%q)", code, string(body))
 	}
 	var persisted []model.Resource
 	if err := json.Unmarshal(body, &persisted); err != nil {
@@ -220,14 +247,53 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Errorf("persisted booking mismatch: got %+v, want %+v", got.Booking, booked.Booking)
 	}
 
-	// Verify persisted booking is also rendered on HTML dashboard for admin (with Force Release)
-	code, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/", "", cfg.Auth.Admin.Username, cfg.Auth.Admin.Password)
+	// 8. Admin signs in via HTML Web UI POST /login on Instance 2, receives HttpOnly JWT cookies,
+	// and views dashboard with persisted booking, Force Release, and Log off button.
+	loginForm := url.Values{
+		"username": {cfg.Auth.Admin.Username},
+		"password": {cfg.Auth.Admin.Password},
+	}.Encode()
+	code, hdr, adminCookies, _ := doHTTP(
+		t, client, http.MethodPost, baseURL2+"/login",
+		"application/x-www-form-urlencoded", loginForm, "", nil,
+	)
+	if code != http.StatusSeeOther || hdr.Get("Location") != "/" {
+		t.Fatalf("POST /login status=%d location=%q, want 303 /", code, hdr.Get("Location"))
+	}
+	if len(adminCookies) < 2 {
+		t.Fatalf("POST /login returned %d cookies, want 2 JWT cookies", len(adminCookies))
+	}
+
+	code, hdr, _, body = doHTTP(t, client, http.MethodGet, baseURL2+"/", "", "", "", adminCookies)
 	if code != http.StatusOK {
 		t.Fatalf("restarted admin GET / status = %d, want 200", code)
 	}
+	if ct := hdr.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET / Content-Type = %q, want text/html", ct)
+	}
 	html := string(body)
-	if !strings.Contains(html, "Rack Server 1") || !strings.Contains(html, "Force Release") {
-		t.Errorf("restarted admin HTML dashboard missing persisted booked resource or Force Release button")
+	for _, want := range []string{"Resource Manager", "Rack Server 1", "Force Release", "Log off", `action="/ui/logout"`} {
+		if !strings.Contains(html, want) {
+			t.Errorf("restarted admin HTML dashboard missing %q", want)
+		}
+	}
+
+	// 9. Admin logs off via POST /ui/logout -> clears both JWT cookies & redirects 303 /login?msg=Signed+out.
+	code, hdr, logoutCookies, _ := doHTTP(t, client, http.MethodPost, baseURL2+"/ui/logout", "", "", "", adminCookies)
+	if code != http.StatusSeeOther || hdr.Get("Location") != "/login?msg=Signed+out" {
+		t.Fatalf("POST /ui/logout status=%d location=%q, want 303 /login?msg=Signed+out", code, hdr.Get("Location"))
+	}
+	var clearedAccess, clearedRefresh bool
+	for _, ck := range logoutCookies {
+		if ck.Name == auth.AccessCookieName && ck.MaxAge == -1 {
+			clearedAccess = true
+		}
+		if ck.Name == auth.RefreshCookieName && ck.MaxAge == -1 {
+			clearedRefresh = true
+		}
+	}
+	if !clearedAccess || !clearedRefresh {
+		t.Errorf("POST /ui/logout did not clear both JWT cookies: %+v", logoutCookies)
 	}
 }
 

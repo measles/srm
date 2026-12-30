@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"resource-manager/internal/auth"
 	"resource-manager/internal/config"
 	"resource-manager/internal/model"
 	"resource-manager/internal/store"
@@ -24,6 +26,7 @@ const (
 	apiAdminPass = "admin-secret-pw"
 	apiUserUser  = "user"
 	apiUserPass  = "user-secret-pw"
+	apiJWTSecret = "handler-test-jwt-secret-key-at-least-32-chars!"
 )
 
 func init() {
@@ -60,6 +63,7 @@ func (c *testClock) Advance(d time.Duration) {
 type testEnv struct {
 	router *gin.Engine
 	store  *store.SQLiteStore
+	tokens *auth.TokenManager
 	clock  *testClock
 }
 
@@ -74,17 +78,26 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Cleanup(func() { _ = st.Close() })
 
 	authCfg := config.AuthConfig{
-		Admin: config.Credentials{Username: apiAdminUser, Password: apiAdminPass},
-		User:  config.Credentials{Username: apiUserUser, Password: apiUserPass},
+		JWTSecret:  apiJWTSecret,
+		AccessTTL:  "15m",
+		RefreshTTL: "2h",
+		Admin:      config.Credentials{Username: apiAdminUser, Password: apiAdminPass},
+		User:       config.Credentials{Username: apiUserUser, Password: apiUserPass},
 	}
+	tm, err := auth.NewTokenManager(authCfg, auth.WithClock(clk.Now))
+	if err != nil {
+		t.Fatalf("auth.NewTokenManager() error: %v", err)
+	}
+
 	return &testEnv{
-		router: NewRouter(st, authCfg),
+		router: NewRouter(st, tm),
 		store:  st,
+		tokens: tm,
 		clock:  clk,
 	}
 }
 
-func (e *testEnv) doJSON(method, path, body, username, password string) *httptest.ResponseRecorder {
+func (e *testEnv) doJSONWithAuthHeader(method, path, body, authHeader string) *httptest.ResponseRecorder {
 	var bodyReader *bytes.Buffer
 	if body != "" {
 		bodyReader = bytes.NewBufferString(body)
@@ -95,12 +108,37 @@ func (e *testEnv) doJSON(method, path, body, username, password string) *httptes
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if username != "" || password != "" {
-		req.SetBasicAuth(username, password)
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
 	}
 	rec := httptest.NewRecorder()
 	e.router.ServeHTTP(rec, req)
 	return rec
+}
+
+func (e *testEnv) doJSONBearer(method, path, body, bearerToken string) *httptest.ResponseRecorder {
+	header := ""
+	if bearerToken != "" {
+		header = "Bearer " + bearerToken
+	}
+	return e.doJSONWithAuthHeader(method, path, body, header)
+}
+
+func (e *testEnv) loginAPI(t *testing.T, username, password string) model.TokenResponse {
+	t.Helper()
+	payload, err := json.Marshal(model.LoginRequest{Username: username, Password: password})
+	if err != nil {
+		t.Fatalf("marshal login request: %v", err)
+	}
+	rec := e.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/login", string(payload), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/login (%s) status = %d, want 200 (body=%q)", username, rec.Code, rec.Body.String())
+	}
+	var resp model.TokenResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal TokenResponse: %v", err)
+	}
+	return resp
 }
 
 func decodeErrorResponse(t *testing.T, rec *httptest.ResponseRecorder) model.ErrorResponse {
@@ -128,7 +166,7 @@ func TestHealthEndpoint(t *testing.T) {
 	env := newTestEnv(t)
 
 	// Public GET /health without auth returns 200 {"status":"ok"}.
-	rec := env.doJSON(http.MethodGet, "/health", "", "", "")
+	rec := env.doJSONWithAuthHeader(http.MethodGet, "/health", "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /health status = %d, want %d (body=%q)", rec.Code, http.StatusOK, rec.Body.String())
 	}
@@ -144,7 +182,7 @@ func TestHealthEndpoint(t *testing.T) {
 	if err := env.store.Close(); err != nil {
 		t.Fatalf("store.Close() error: %v", err)
 	}
-	recDown := env.doJSON(http.MethodGet, "/health", "", "", "")
+	recDown := env.doJSONWithAuthHeader(http.MethodGet, "/health", "", "")
 	if recDown.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GET /health (DB closed) status = %d, want %d (body=%q)", recDown.Code, http.StatusServiceUnavailable, recDown.Body.String())
 	}
@@ -154,8 +192,150 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 }
 
+func TestAPIAuthLoginAndRefresh(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Login validation errors -> 400 + Cache-Control: no-store.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "empty body", body: ""},
+		{name: "malformed JSON", body: "{bad"},
+		{name: "missing username", body: `{"password":"admin-secret-pw"}`},
+		{name: "whitespace username", body: `{"username":"   ","password":"admin-secret-pw"}`},
+		{name: "missing password", body: `{"username":"admin"}`},
+	} {
+		t.Run("login 400 "+tc.name, func(t *testing.T) {
+			rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/login", tc.body, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			decodeErrorResponse(t, rec)
+		})
+	}
+
+	// Login invalid credentials -> 401 + Cache-Control: no-store, no password leak.
+	for _, tc := range []struct {
+		name string
+		user string
+		pass string
+	}{
+		{name: "wrong admin password", user: apiAdminUser, pass: "wrong-pw"},
+		{name: "unknown user", user: "ghost", pass: apiAdminPass},
+		{name: "cross-account pair", user: apiAdminUser, pass: apiUserPass},
+	} {
+		t.Run("login 401 "+tc.name, func(t *testing.T) {
+			payload, _ := json.Marshal(model.LoginRequest{Username: tc.user, Password: tc.pass})
+			rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/login", string(payload), "")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (body=%q)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if strings.Contains(rec.Body.String(), tc.pass) || strings.Contains(rec.Body.String(), apiJWTSecret) {
+				t.Errorf("401 response leaked sensitive value: %q", rec.Body.String())
+			}
+			decodeErrorResponse(t, rec)
+		})
+	}
+
+	// Successful login returns 200 + Cache-Control: no-store + Bearer JWT pair.
+	loginPayload, _ := json.Marshal(model.LoginRequest{Username: apiUserUser, Password: apiUserPass})
+	loginRec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/login", string(loginPayload), "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200 (body=%q)", loginRec.Code, loginRec.Body.String())
+	}
+	if got := loginRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("login Cache-Control = %q, want no-store", got)
+	}
+	var initial model.TokenResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("unmarshal login response: %v", err)
+	}
+	if initial.TokenType != "Bearer" || initial.ExpiresIn != 900 || initial.RefreshExpiresIn != 7200 {
+		t.Fatalf("unexpected token metadata: %+v", initial)
+	}
+	if initial.AccessToken == "" || initial.RefreshToken == "" || initial.AccessToken == initial.RefreshToken {
+		t.Fatalf("expected distinct non-empty access and refresh tokens")
+	}
+
+	// Refresh validation errors -> 400 + Cache-Control: no-store.
+	for _, badBody := range []string{"", "{bad", `{}`, `{"refresh_token":"   "}`} {
+		rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", badBody, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("refresh body=%q status = %d, want 400", badBody, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("refresh 400 Cache-Control = %q, want no-store", got)
+		}
+		decodeErrorResponse(t, rec)
+	}
+
+	// Refresh rejects access token and tampered token -> 401.
+	for _, badTok := range []string{initial.AccessToken, "tampered.jwt.token"} {
+		body, _ := json.Marshal(model.RefreshRequest{RefreshToken: badTok})
+		rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", string(body), "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("refresh bad token status = %d, want 401", rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("refresh 401 Cache-Control = %q, want no-store", got)
+		}
+		decodeErrorResponse(t, rec)
+	}
+
+	// Advance clock by 15m: access token expires (401), refresh succeeds with sliding pair!
+	env.clock.Advance(15 * time.Minute)
+	if rec := env.doJSONBearer(http.MethodGet, "/api/v1/resources", "", initial.AccessToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired access token status = %d, want 401", rec.Code)
+	}
+
+	refreshBody, _ := json.Marshal(model.RefreshRequest{RefreshToken: initial.RefreshToken})
+	refRec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", string(refreshBody), "")
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/refresh status = %d, want 200 (body=%q)", refRec.Code, refRec.Body.String())
+	}
+	if got := refRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("refresh 200 Cache-Control = %q, want no-store", got)
+	}
+	var refreshed model.TokenResponse
+	if err := json.Unmarshal(refRec.Body.Bytes(), &refreshed); err != nil {
+		t.Fatalf("unmarshal refresh response: %v", err)
+	}
+	if refreshed.TokenType != "Bearer" || refreshed.ExpiresIn != 900 || refreshed.RefreshExpiresIn != 7200 {
+		t.Errorf("refreshed metadata = %+v, unexpected", refreshed)
+	}
+	if rec := env.doJSONBearer(http.MethodGet, "/api/v1/resources", "", refreshed.AccessToken); rec.Code != http.StatusOK {
+		t.Fatalf("refreshed access token GET /api/v1/resources status = %d, want 200", rec.Code)
+	}
+
+	// Advance another 1h45m (t0 + 2h00m): original refresh token is expired (401),
+	// while the sliding refresh token (issued at t0+15m, expires t0+2h15m) is still valid!
+	env.clock.Advance(1*time.Hour + 45*time.Minute)
+	if rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", string(refreshBody), ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired original refresh token status = %d, want 401", rec.Code)
+	}
+	slidingBody, _ := json.Marshal(model.RefreshRequest{RefreshToken: refreshed.RefreshToken})
+	if rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", string(slidingBody), ""); rec.Code != http.StatusOK {
+		t.Fatalf("sliding refresh token at t0+2h status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// Advance past sliding refresh expiry (t0 + 2h15m): sliding token now returns 401.
+	env.clock.Advance(15 * time.Minute)
+	if rec := env.doJSONWithAuthHeader(http.MethodPost, "/api/v1/auth/refresh", string(slidingBody), ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired sliding refresh token status = %d, want 401", rec.Code)
+	}
+}
+
 func TestAPIRequiresAuthentication(t *testing.T) {
 	env := newTestEnv(t)
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass)
+	basicHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(apiAdminUser+":"+apiAdminPass))
 
 	endpoints := []struct {
 		method string
@@ -171,39 +351,45 @@ func TestAPIRequiresAuthentication(t *testing.T) {
 		{http.MethodPost, "/api/v1/resources/1/release", ""},
 	}
 
-	for _, ep := range endpoints {
-		t.Run("no auth "+ep.method+" "+ep.path, func(t *testing.T) {
-			rec := env.doJSON(ep.method, ep.path, ep.body, "", "")
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
-			}
-			if rec.Header().Get("WWW-Authenticate") == "" {
-				t.Error("missing WWW-Authenticate header on 401")
-			}
-			errResp := decodeErrorResponse(t, rec)
-			if errResp.Error != "unauthorized" {
-				t.Errorf("error = %q, want %q", errResp.Error, "unauthorized")
-			}
-		})
+	authCases := []struct {
+		name   string
+		header string
+	}{
+		{name: "no auth", header: ""},
+		{name: "obsolete Basic auth rejected", header: basicHeader},
+		{name: "invalid Bearer token", header: "Bearer invalid.jwt.token"},
+		{name: "refresh token passed as Bearer", header: "Bearer " + userTok.RefreshToken},
+	}
 
-		t.Run("wrong creds "+ep.method+" "+ep.path, func(t *testing.T) {
-			rec := env.doJSON(ep.method, ep.path, ep.body, apiAdminUser, "wrong-password")
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
-			}
-			decodeErrorResponse(t, rec)
-		})
+	for _, ep := range endpoints {
+		for _, ac := range authCases {
+			t.Run(ac.name+" "+ep.method+" "+ep.path, func(t *testing.T) {
+				rec := env.doJSONWithAuthHeader(ep.method, ep.path, ep.body, ac.header)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="Resource Manager"` {
+					t.Errorf("WWW-Authenticate = %q, want %q", got, `Bearer realm="Resource Manager"`)
+				}
+				errResp := decodeErrorResponse(t, rec)
+				if errResp.Error != "unauthorized" {
+					t.Errorf("error = %q, want %q", errResp.Error, "unauthorized")
+				}
+			})
+		}
 	}
 }
 
 func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
 
 	// Empty list returns non-null JSON array [] for both user and admin.
-	for _, creds := range [][2]string{{apiAdminUser, apiAdminPass}, {apiUserUser, apiUserPass}} {
-		rec := env.doJSON(http.MethodGet, "/api/v1/resources", "", creds[0], creds[1])
+	for name, tok := range map[string]string{"admin": adminTok, "user": userTok} {
+		rec := env.doJSONBearer(http.MethodGet, "/api/v1/resources", "", tok)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /api/v1/resources (%s) status = %d, want 200", creds[0], rec.Code)
+			t.Fatalf("GET /api/v1/resources (%s) status = %d, want 200", name, rec.Code)
 		}
 		if strings.TrimSpace(rec.Body.String()) != "[]" {
 			t.Errorf("empty list body = %q, want \"[]\"", rec.Body.String())
@@ -211,14 +397,14 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	}
 
 	// Non-admin cannot POST create -> 403.
-	rec := env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Server A"}`, apiUserUser, apiUserPass)
+	rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Server A"}`, userTok)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("user POST create status = %d, want 403", rec.Code)
 	}
 	decodeErrorResponse(t, rec)
 
 	// Admin POST create -> 201, booking field omitted in raw JSON.
-	rec = env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"  Staging Server A  ","description":"Lab rack 2"}`, apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"  Staging Server A  ","description":"Lab rack 2"}`, adminTok)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("admin POST create status = %d, want 201 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -237,10 +423,10 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	idPath := fmt.Sprintf("/api/v1/resources/%d", created.ID)
 
 	// Both admin and user can GET list and GET by ID.
-	for _, creds := range [][2]string{{apiAdminUser, apiAdminPass}, {apiUserUser, apiUserPass}} {
-		listRec := env.doJSON(http.MethodGet, "/api/v1/resources", "", creds[0], creds[1])
+	for name, tok := range map[string]string{"admin": adminTok, "user": userTok} {
+		listRec := env.doJSONBearer(http.MethodGet, "/api/v1/resources", "", tok)
 		if listRec.Code != http.StatusOK {
-			t.Fatalf("GET list (%s) status = %d, want 200", creds[0], listRec.Code)
+			t.Fatalf("GET list (%s) status = %d, want 200", name, listRec.Code)
 		}
 		var list []model.Resource
 		if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
@@ -250,9 +436,9 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 			t.Fatalf("list = %+v, want 1 item with ID %d", list, created.ID)
 		}
 
-		getRec := env.doJSON(http.MethodGet, idPath, "", creds[0], creds[1])
+		getRec := env.doJSONBearer(http.MethodGet, idPath, "", tok)
 		if getRec.Code != http.StatusOK {
-			t.Fatalf("GET by id (%s) status = %d, want 200", creds[0], getRec.Code)
+			t.Fatalf("GET by id (%s) status = %d, want 200", name, getRec.Code)
 		}
 		got := decodeResource(t, getRec)
 		if got.ID != created.ID || got.Name != created.Name {
@@ -261,7 +447,7 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	}
 
 	// Non-admin cannot PUT update -> 403.
-	rec = env.doJSON(http.MethodPut, idPath, `{"name":"Hacked","description":"nope"}`, apiUserUser, apiUserPass)
+	rec = env.doJSONBearer(http.MethodPut, idPath, `{"name":"Hacked","description":"nope"}`, userTok)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("user PUT update status = %d, want 403", rec.Code)
 	}
@@ -269,7 +455,7 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 
 	// Admin PUT update -> 200.
 	env.clock.Advance(5 * time.Minute)
-	rec = env.doJSON(http.MethodPut, idPath, `{"name":"Staging Server A2","description":"Rack 3"}`, apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodPut, idPath, `{"name":"Staging Server A2","description":"Rack 3"}`, adminTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin PUT update status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -279,14 +465,14 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	}
 
 	// Non-admin cannot DELETE -> 403.
-	rec = env.doJSON(http.MethodDelete, idPath, "", apiUserUser, apiUserPass)
+	rec = env.doJSONBearer(http.MethodDelete, idPath, "", userTok)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("user DELETE status = %d, want 403", rec.Code)
 	}
 	decodeErrorResponse(t, rec)
 
 	// Admin DELETE -> 204 No Content with empty body.
-	rec = env.doJSON(http.MethodDelete, idPath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodDelete, idPath, "", adminTok)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("admin DELETE status = %d, want 204 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -295,7 +481,7 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 	}
 
 	// Deleted resource returns 404.
-	rec = env.doJSON(http.MethodGet, idPath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodGet, idPath, "", adminTok)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("GET deleted resource status = %d, want 404", rec.Code)
 	}
@@ -304,10 +490,12 @@ func TestAdminCRUDLifecycleAndUserRBAC(t *testing.T) {
 
 func TestAPIValidationAndStatusMatrix(t *testing.T) {
 	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
 
 	// Seed two resources.
-	r1 := decodeResource(t, env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Alpha","description":"one"}`, apiAdminUser, apiAdminPass))
-	r2 := decodeResource(t, env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Beta","description":"two"}`, apiAdminUser, apiAdminPass))
+	r1 := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Alpha","description":"one"}`, adminTok))
+	r2 := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Beta","description":"two"}`, adminTok))
 
 	// Invalid / non-positive IDs -> 400 across all :id routes.
 	for _, badID := range []string{"abc", "0", "-7"} {
@@ -322,7 +510,7 @@ func TestAPIValidationAndStatusMatrix(t *testing.T) {
 			{http.MethodPost, "/api/v1/resources/" + badID + "/book", `{"duration":"1h"}`},
 			{http.MethodPost, "/api/v1/resources/" + badID + "/release", ""},
 		} {
-			rec := env.doJSON(ep.method, ep.path, ep.body, apiAdminUser, apiAdminPass)
+			rec := env.doJSONBearer(ep.method, ep.path, ep.body, adminTok)
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("%s %s status = %d, want 400", ep.method, ep.path, rec.Code)
 			}
@@ -342,7 +530,7 @@ func TestAPIValidationAndStatusMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/resources/999/book", `{"duration":"1h"}`},
 		{http.MethodPost, "/api/v1/resources/999/release", ""},
 	} {
-		rec := env.doJSON(ep.method, ep.path, ep.body, apiAdminUser, apiAdminPass)
+		rec := env.doJSONBearer(ep.method, ep.path, ep.body, adminTok)
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("%s %s status = %d, want 404", ep.method, ep.path, rec.Code)
 		}
@@ -351,32 +539,32 @@ func TestAPIValidationAndStatusMatrix(t *testing.T) {
 
 	// Malformed JSON and empty body -> 400.
 	for _, badBody := range []string{"", "{not-json"} {
-		if rec := env.doJSON(http.MethodPost, "/api/v1/resources", badBody, apiAdminUser, apiAdminPass); rec.Code != http.StatusBadRequest {
+		if rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", badBody, adminTok); rec.Code != http.StatusBadRequest {
 			t.Errorf("POST create body=%q status=%d, want 400", badBody, rec.Code)
 		}
-		if rec := env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r1.ID), badBody, apiAdminUser, apiAdminPass); rec.Code != http.StatusBadRequest {
+		if rec := env.doJSONBearer(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r1.ID), badBody, adminTok); rec.Code != http.StatusBadRequest {
 			t.Errorf("PUT update body=%q status=%d, want 400", badBody, rec.Code)
 		}
-		if rec := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/resources/%d/book", r1.ID), badBody, apiUserUser, apiUserPass); rec.Code != http.StatusBadRequest {
+		if rec := env.doJSONBearer(http.MethodPost, fmt.Sprintf("/api/v1/resources/%d/book", r1.ID), badBody, userTok); rec.Code != http.StatusBadRequest {
 			t.Errorf("POST book body=%q status=%d, want 400", badBody, rec.Code)
 		}
 	}
 
 	// Empty / whitespace name -> 400 on POST & PUT.
 	for _, payload := range []string{`{"name":""}`, `{"name":"   ","description":"ok"}`} {
-		if rec := env.doJSON(http.MethodPost, "/api/v1/resources", payload, apiAdminUser, apiAdminPass); rec.Code != http.StatusBadRequest {
+		if rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", payload, adminTok); rec.Code != http.StatusBadRequest {
 			t.Errorf("POST create %s status=%d, want 400", payload, rec.Code)
 		}
-		if rec := env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r1.ID), payload, apiAdminUser, apiAdminPass); rec.Code != http.StatusBadRequest {
+		if rec := env.doJSONBearer(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r1.ID), payload, adminTok); rec.Code != http.StatusBadRequest {
 			t.Errorf("PUT update %s status=%d, want 400", payload, rec.Code)
 		}
 	}
 
 	// Duplicate name -> 409 on POST & PUT.
-	if rec := env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Alpha"}`, apiAdminUser, apiAdminPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Alpha"}`, adminTok); rec.Code != http.StatusConflict {
 		t.Errorf("POST duplicate name status=%d, want 409", rec.Code)
 	}
-	if rec := env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r2.ID), `{"name":"Alpha"}`, apiAdminUser, apiAdminPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPut, fmt.Sprintf("/api/v1/resources/%d", r2.ID), `{"name":"Alpha"}`, adminTok); rec.Code != http.StatusConflict {
 		t.Errorf("PUT duplicate name status=%d, want 409", rec.Code)
 	}
 
@@ -384,7 +572,7 @@ func TestAPIValidationAndStatusMatrix(t *testing.T) {
 	bookPath := fmt.Sprintf("/api/v1/resources/%d/book", r1.ID)
 	for _, badDur := range []string{"", "   ", "0s", "0d", "-1h", "1d-2h", "1d0", "2w", "invalid"} {
 		body := fmt.Sprintf(`{"duration":%q}`, badDur)
-		rec := env.doJSON(http.MethodPost, bookPath, body, apiUserUser, apiUserPass)
+		rec := env.doJSONBearer(http.MethodPost, bookPath, body, userTok)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("POST book duration=%q status=%d, want 400", badDur, rec.Code)
 		}
@@ -394,15 +582,17 @@ func TestAPIValidationAndStatusMatrix(t *testing.T) {
 
 func TestBookingSpoofingProtectionDoubleBookAndAdminBookedRules(t *testing.T) {
 	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
 
-	res := decodeResource(t, env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"GPU Box","description":"A100"}`, apiAdminUser, apiAdminPass))
+	res := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"GPU Box","description":"A100"}`, adminTok))
 	idPath := fmt.Sprintf("/api/v1/resources/%d", res.ID)
 	bookPath := idPath + "/book"
 	releasePath := idPath + "/release"
 
 	// User attempts to spoof booked_by="admin" in JSON payload; server must bind booked_by="user".
 	tBook := env.clock.Now()
-	rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"2h","booked_by":"admin"}`, apiUserUser, apiUserPass)
+	rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"2h","booked_by":"admin"}`, userTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST book status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -418,16 +608,16 @@ func TestBookingSpoofingProtectionDoubleBookAndAdminBookedRules(t *testing.T) {
 	}
 
 	// Double-booking returns 409 for both user and admin.
-	if rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"30m"}`, apiUserUser, apiUserPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"30m"}`, userTok); rec.Code != http.StatusConflict {
 		t.Errorf("user double-book status = %d, want 409", rec.Code)
 	}
-	if rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"30m"}`, apiAdminUser, apiAdminPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"30m"}`, adminTok); rec.Code != http.StatusConflict {
 		t.Errorf("admin double-book status = %d, want 409", rec.Code)
 	}
 
 	// Admin PUT while booked succeeds and preserves active booking.
-	env.clock.Advance(15 * time.Minute)
-	rec = env.doJSON(http.MethodPut, idPath, `{"name":"GPU Box Prime","description":"A100 80GB"}`, apiAdminUser, apiAdminPass)
+	env.clock.Advance(10 * time.Minute)
+	rec = env.doJSONBearer(http.MethodPut, idPath, `{"name":"GPU Box Prime","description":"A100 80GB"}`, adminTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin PUT while booked status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -440,14 +630,14 @@ func TestBookingSpoofingProtectionDoubleBookAndAdminBookedRules(t *testing.T) {
 	}
 
 	// Admin DELETE while booked returns 409 Conflict.
-	rec = env.doJSON(http.MethodDelete, idPath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodDelete, idPath, "", adminTok)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("admin DELETE while booked status = %d, want 409", rec.Code)
 	}
 	decodeErrorResponse(t, rec)
 
 	// User releases own booking (empty body) -> 200, booking omitted in JSON.
-	rec = env.doJSON(http.MethodPost, releasePath, "", apiUserUser, apiUserPass)
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", userTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("owner POST release status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -464,7 +654,7 @@ func TestBookingSpoofingProtectionDoubleBookAndAdminBookedRules(t *testing.T) {
 	}
 
 	// Admin DELETE now succeeds -> 204.
-	rec = env.doJSON(http.MethodDelete, idPath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodDelete, idPath, "", adminTok)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("admin DELETE after release status = %d, want 204", rec.Code)
 	}
@@ -472,40 +662,42 @@ func TestBookingSpoofingProtectionDoubleBookAndAdminBookedRules(t *testing.T) {
 
 func TestReleaseAuthorizationAndConflict(t *testing.T) {
 	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
 
-	res := decodeResource(t, env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Router 1"}`, apiAdminUser, apiAdminPass))
+	res := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Router 1"}`, adminTok))
 	bookPath := fmt.Sprintf("/api/v1/resources/%d/book", res.ID)
 	releasePath := fmt.Sprintf("/api/v1/resources/%d/release", res.ID)
 
 	// Releasing available resource returns 409 for both user and admin.
-	if rec := env.doJSON(http.MethodPost, releasePath, "", apiUserUser, apiUserPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, releasePath, "", userTok); rec.Code != http.StatusConflict {
 		t.Errorf("user release available status = %d, want 409", rec.Code)
 	}
-	if rec := env.doJSON(http.MethodPost, releasePath, "", apiAdminUser, apiAdminPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, releasePath, "", adminTok); rec.Code != http.StatusConflict {
 		t.Errorf("admin release available status = %d, want 409", rec.Code)
 	}
 
 	// Admin books resource; non-admin user gets 403 trying to release admin's booking.
-	if rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"1h"}`, apiAdminUser, apiAdminPass); rec.Code != http.StatusOK {
+	if rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"1h"}`, adminTok); rec.Code != http.StatusOK {
 		t.Fatalf("admin book status = %d, want 200", rec.Code)
 	}
-	rec := env.doJSON(http.MethodPost, releasePath, "", apiUserUser, apiUserPass)
+	rec := env.doJSONBearer(http.MethodPost, releasePath, "", userTok)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("user release admin booking status = %d, want 403", rec.Code)
 	}
 	decodeErrorResponse(t, rec)
 
 	// Admin releases own booking -> 200.
-	rec = env.doJSON(http.MethodPost, releasePath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", adminTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin release own booking status = %d, want 200", rec.Code)
 	}
 
 	// User books resource; admin force-releases user's booking -> 200.
-	if rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"2h"}`, apiUserUser, apiUserPass); rec.Code != http.StatusOK {
+	if rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"2h"}`, userTok); rec.Code != http.StatusOK {
 		t.Fatalf("user book status = %d, want 200", rec.Code)
 	}
-	rec = env.doJSON(http.MethodPost, releasePath, "", apiAdminUser, apiAdminPass)
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", adminTok)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin force-release status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -517,32 +709,37 @@ func TestReleaseAuthorizationAndConflict(t *testing.T) {
 
 func TestClockDrivenAutoExpiryOverHTTP(t *testing.T) {
 	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
 
-	res := decodeResource(t, env.doJSON(http.MethodPost, "/api/v1/resources", `{"name":"Expiry Runner"}`, apiAdminUser, apiAdminPass))
+	res := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"Expiry Runner"}`, adminTok))
 	idPath := fmt.Sprintf("/api/v1/resources/%d", res.ID)
 	bookPath := idPath + "/book"
 	releasePath := idPath + "/release"
 
 	// Book for 1d12h (36h) as user.
 	tStart := env.clock.Now()
-	if rec := env.doJSON(http.MethodPost, bookPath, `{"duration":"1d12h"}`, apiUserUser, apiUserPass); rec.Code != http.StatusOK {
+	if rec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"1d12h"}`, userTok); rec.Code != http.StatusOK {
 		t.Fatalf("user book 1d12h status = %d, want 200", rec.Code)
 	}
 	until := tStart.Add(36 * time.Hour)
 
-	// 1ns before expiry: still booked, delete blocked with 409.
+	// 1ns before expiry: re-authenticate after 36h clock jump; still booked, delete blocked with 409.
 	env.clock.Set(until.Add(-1 * time.Nanosecond))
-	gotBefore := decodeResource(t, env.doJSON(http.MethodGet, idPath, "", apiUserUser, apiUserPass))
+	adminTok = env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	userTok = env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
+
+	gotBefore := decodeResource(t, env.doJSONBearer(http.MethodGet, idPath, "", userTok))
 	if gotBefore.State != model.StateBooked || gotBefore.Booking == nil {
 		t.Fatalf("1ns before expiry got %+v, want booked", gotBefore)
 	}
-	if rec := env.doJSON(http.MethodDelete, idPath, "", apiAdminUser, apiAdminPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodDelete, idPath, "", adminTok); rec.Code != http.StatusConflict {
 		t.Errorf("DELETE 1ns before expiry status = %d, want 409", rec.Code)
 	}
 
 	// At exact booked_until: GET list reflects auto-expiry, release returns 409, and immediate re-book succeeds.
 	env.clock.Set(until)
-	listRec := env.doJSON(http.MethodGet, "/api/v1/resources", "", apiUserUser, apiUserPass)
+	listRec := env.doJSONBearer(http.MethodGet, "/api/v1/resources", "", userTok)
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("GET list at expiry status = %d, want 200", listRec.Code)
 	}
@@ -554,11 +751,11 @@ func TestClockDrivenAutoExpiryOverHTTP(t *testing.T) {
 		t.Fatalf("GET list at expiry = %+v, want single available resource", list)
 	}
 
-	if rec := env.doJSON(http.MethodPost, releasePath, "", apiUserUser, apiUserPass); rec.Code != http.StatusConflict {
+	if rec := env.doJSONBearer(http.MethodPost, releasePath, "", userTok); rec.Code != http.StatusConflict {
 		t.Errorf("release after auto-expiry status = %d, want 409", rec.Code)
 	}
 
-	rebookRec := env.doJSON(http.MethodPost, bookPath, `{"duration":"45m"}`, apiAdminUser, apiAdminPass)
+	rebookRec := env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"45m"}`, adminTok)
 	if rebookRec.Code != http.StatusOK {
 		t.Fatalf("re-book after expiry status = %d, want 200 (body=%q)", rebookRec.Code, rebookRec.Body.String())
 	}
@@ -567,9 +764,10 @@ func TestClockDrivenAutoExpiryOverHTTP(t *testing.T) {
 		t.Fatalf("rebooked = %+v, want booked by admin", rebooked)
 	}
 
-	// After second lease expires, admin DELETE succeeds with 204.
+	// After second lease expires (45m > 15m access TTL), re-authenticate and DELETE succeeds with 204.
 	env.clock.Advance(45 * time.Minute)
-	if rec := env.doJSON(http.MethodDelete, idPath, "", apiAdminUser, apiAdminPass); rec.Code != http.StatusNoContent {
+	adminTok = env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	if rec := env.doJSONBearer(http.MethodDelete, idPath, "", adminTok); rec.Code != http.StatusNoContent {
 		t.Errorf("DELETE after second lease expiry status = %d, want 204", rec.Code)
 	}
 }

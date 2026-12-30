@@ -573,6 +573,18 @@ func TestVerifyTamperingAndAttackVectors(t *testing.T) {
 	}
 	tamperedSigTok := parts[0] + "." + parts[1] + "." + flippedSig
 
+	// Non-canonical trailing base64url bits in signature (43-char encoding of 32-byte HMAC
+	// has 2 unused trailing bits; flipping bit 0 of the last char would decode identically
+	// under non-strict base64, so base64.RawURLEncoding.Strict() must reject it).
+	const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastSigChar := parts[2][len(parts[2])-1]
+	lastIdx := strings.IndexByte(b64Alphabet, lastSigChar)
+	if lastIdx < 0 {
+		t.Fatalf("unexpected base64url char %q in signature", lastSigChar)
+	}
+	nonCanonicalSig := parts[2][:len(parts[2])-1] + string(b64Alphabet[lastIdx^1])
+	nonCanonicalSigTok := parts[0] + "." + parts[1] + "." + nonCanonicalSig
+
 	// Padded base64url (non-raw) token.
 	paddedHeader := base64.URLEncoding.EncodeToString([]byte(validHdrJSON))
 	paddedPayload := base64.URLEncoding.EncodeToString(validClaimsBytes)
@@ -625,6 +637,7 @@ func TestVerifyTamperingAndAttackVectors(t *testing.T) {
 		{name: "empty payload segment", token: parts[0] + ".." + parts[2]},
 		{name: "empty signature segment", token: parts[0] + "." + parts[1] + "."},
 		{name: "padded base64url segments", token: paddedTok},
+		{name: "non-canonical trailing base64url bits in signature", token: nonCanonicalSigTok},
 		{name: "non-base64url characters in signature", token: parts[0] + "." + parts[1] + ".***invalid***"},
 		{name: "invalid header JSON signed with access subkey", token: craftRawToken(`{not-json`, string(validClaimsBytes), accessKey)},
 		{name: "invalid payload JSON signed with access subkey", token: craftRawToken(validHdrJSON, `{not-json`, accessKey)},
