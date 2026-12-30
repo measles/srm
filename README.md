@@ -2,6 +2,8 @@
 
 A simple, self-contained **Go** web application built with **Gin** and backed by a local **SQLite** database (`modernc.org/sqlite`, pure Go). It manages shared resource objects with admin-authored metadata (`name`, `description`) and duration-based booking leases (`available` / `booked`) with both automatic expiration and manual release, protected by a **stateless HS256 JWT** authentication schema across an embedded **HTML Web UI** and a **JSON REST API**.
 
+![Main screen](main-screen.png)
+
 ## Features
 
 - **Stateless HS256 JWT authentication** (pure Go standard library, zero external JWT libraries) backed by two TOML-configured accounts (`admin` and `user`) and domain-separated access/refresh signing keys:

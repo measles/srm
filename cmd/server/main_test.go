@@ -1,3 +1,19 @@
+// Simple Resource Manager
+// Copyright (C) 2026  Andrej Zacharevicz
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 package main
 
 import (
@@ -6,8 +22,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -251,6 +269,12 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("restarted GET /login status = %d, want 200", code)
 	}
 	loginHTML := string(body)
+	if !strings.HasPrefix(loginHTML, "<!DOCTYPE html>") {
+		t.Errorf("restarted GET /login does not start with <!DOCTYPE html>")
+	}
+	if strings.Contains(loginHTML, "GNU General Public License") {
+		t.Errorf("restarted GET /login unexpectedly leaked license HTML comment in rendered output")
+	}
 	for _, want := range []string{
 		`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`,
 		`src="/static/icons/site.svg"`,
@@ -316,6 +340,12 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Errorf("GET / Content-Type = %q, want text/html", ct)
 	}
 	html := string(body)
+	if !strings.HasPrefix(html, "<!DOCTYPE html>") {
+		t.Errorf("restarted admin GET / does not start with <!DOCTYPE html>")
+	}
+	if strings.Contains(html, "GNU General Public License") {
+		t.Errorf("restarted admin GET / unexpectedly leaked license HTML comment in rendered output")
+	}
 	for _, want := range []string{
 		"Resource Manager",
 		"Rack Server 1",
@@ -497,5 +527,196 @@ func TestRunPreCanceledContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run(pre-canceled ctx) hung instead of shutting down cleanly")
+	}
+}
+
+const expectedGPLv3Notice = `Simple Resource Manager
+Copyright (C) 2026  Andrej Zacharevicz
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.`
+
+func stripLineCommentPrefix(lines []string, prefix string) (string, error) {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		switch {
+		case line == prefix:
+			out[i] = ""
+		case strings.HasPrefix(line, prefix+" "):
+			out[i] = strings.TrimPrefix(line, prefix+" ")
+		default:
+			return "", fmt.Errorf("line %d (%q) does not have expected %q comment prefix", i+1, line, prefix)
+		}
+	}
+	return strings.Join(out, "\n"), nil
+}
+
+func TestSourceFilesGPLv3LicenseHeaders(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("failed to locate repository root at %q: %v", repoRoot, err)
+	}
+
+	noticeLines := strings.Split(expectedGPLv3Notice, "\n")
+	noticeLen := len(noticeLines)
+
+	var files []string
+	for _, rootFile := range []string{"Makefile", "Dockerfile"} {
+		files = append(files, rootFile)
+	}
+	for _, dir := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(repoRoot, dir), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			files = append(files, rel)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+
+	counts := map[string]int{}
+	for _, rel := range files {
+		rel := rel
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			content := string(data)
+			if strings.Contains(content, "\r\n") {
+				t.Fatalf("%s: unexpected CRLF line endings", rel)
+			}
+			lines := strings.Split(content, "\n")
+
+			base := filepath.Base(rel)
+			ext := filepath.Ext(rel)
+
+			switch {
+			case ext == ".go":
+				counts[".go"]++
+				if len(lines) < noticeLen+2 {
+					t.Fatalf("%s: too short (%d lines) to contain GPLv3 header", rel, len(lines))
+				}
+				got, err := stripLineCommentPrefix(lines[:noticeLen], "//")
+				if err != nil {
+					t.Fatalf("%s: %v", rel, err)
+				}
+				if got != expectedGPLv3Notice {
+					t.Errorf("%s: GPLv3 header mismatch:\ngot:\n%s\n\nwant:\n%s", rel, got, expectedGPLv3Notice)
+				}
+				if lines[noticeLen] != "" {
+					t.Errorf("%s: line %d = %q, want blank line separating license header from package clause", rel, noticeLen+1, lines[noticeLen])
+				}
+
+			case base == "Makefile":
+				counts["Makefile"]++
+				if len(lines) < noticeLen+1 {
+					t.Fatalf("%s: too short (%d lines) to contain GPLv3 header", rel, len(lines))
+				}
+				got, err := stripLineCommentPrefix(lines[:noticeLen], "#")
+				if err != nil {
+					t.Fatalf("%s: %v", rel, err)
+				}
+				if got != expectedGPLv3Notice {
+					t.Errorf("%s: GPLv3 header mismatch:\ngot:\n%s\n\nwant:\n%s", rel, got, expectedGPLv3Notice)
+				}
+				if lines[noticeLen] != "" {
+					t.Errorf("%s: line %d = %q, want blank line after license header", rel, noticeLen+1, lines[noticeLen])
+				}
+
+			case base == "Dockerfile":
+				counts["Dockerfile"]++
+				if len(lines) < noticeLen+2 {
+					t.Fatalf("%s: too short (%d lines) to contain syntax directive and GPLv3 header", rel, len(lines))
+				}
+				if lines[0] != "# syntax=docker/dockerfile:1" {
+					t.Errorf("%s: line 1 = %q, want %q", rel, lines[0], "# syntax=docker/dockerfile:1")
+				}
+				got, err := stripLineCommentPrefix(lines[1:1+noticeLen], "#")
+				if err != nil {
+					t.Fatalf("%s: %v", rel, err)
+				}
+				if got != expectedGPLv3Notice {
+					t.Errorf("%s: GPLv3 header mismatch:\ngot:\n%s\n\nwant:\n%s", rel, got, expectedGPLv3Notice)
+				}
+				if lines[1+noticeLen] != "" {
+					t.Errorf("%s: line %d = %q, want blank line after license header", rel, 2+noticeLen, lines[1+noticeLen])
+				}
+
+			case ext == ".html":
+				counts[".html"]++
+				if len(lines) < noticeLen+3 {
+					t.Fatalf("%s: too short (%d lines) to contain DOCTYPE and GPLv3 header", rel, len(lines))
+				}
+				if lines[0] != "<!DOCTYPE html>" {
+					t.Errorf("%s: line 1 = %q, want %q", rel, lines[0], "<!DOCTYPE html>")
+				}
+				if lines[1] != "<!--" {
+					t.Errorf("%s: line 2 = %q, want %q", rel, lines[1], "<!--")
+				}
+				if lines[2+noticeLen] != "-->" {
+					t.Errorf("%s: line %d = %q, want %q", rel, 3+noticeLen, lines[2+noticeLen], "-->")
+				}
+				got := strings.Join(lines[2:2+noticeLen], "\n")
+				if got != expectedGPLv3Notice {
+					t.Errorf("%s: GPLv3 header mismatch:\ngot:\n%s\n\nwant:\n%s", rel, got, expectedGPLv3Notice)
+				}
+
+			case ext == ".svg":
+				counts[".svg"]++
+				if len(lines) < noticeLen+3 {
+					t.Fatalf("%s: too short (%d lines) to contain GPLv3 header and <svg>", rel, len(lines))
+				}
+				if lines[0] != "<!--" {
+					t.Errorf("%s: line 1 = %q, want %q", rel, lines[0], "<!--")
+				}
+				if lines[1+noticeLen] != "-->" {
+					t.Errorf("%s: line %d = %q, want %q", rel, 2+noticeLen, lines[1+noticeLen], "-->")
+				}
+				got := strings.Join(lines[1:1+noticeLen], "\n")
+				if got != expectedGPLv3Notice {
+					t.Errorf("%s: GPLv3 header mismatch:\ngot:\n%s\n\nwant:\n%s", rel, got, expectedGPLv3Notice)
+				}
+				if !strings.HasPrefix(lines[2+noticeLen], "<svg ") {
+					t.Errorf("%s: line %d = %q, want <svg ...> root element", rel, 3+noticeLen, lines[2+noticeLen])
+				}
+
+			default:
+				t.Errorf("%s: unhandled source file type under cmd/ or internal/; add GPLv3 header check", rel)
+			}
+		})
+	}
+
+	if counts[".go"] < 24 {
+		t.Errorf("checked %d .go files, want at least 24 (12 production + 12 test)", counts[".go"])
+	}
+	if counts[".html"] < 2 {
+		t.Errorf("checked %d .html files, want at least 2", counts[".html"])
+	}
+	if counts[".svg"] < 7 {
+		t.Errorf("checked %d .svg files, want at least 7", counts[".svg"])
+	}
+	if counts["Makefile"] != 1 || counts["Dockerfile"] != 1 {
+		t.Errorf("unexpected root build file counts: Makefile=%d Dockerfile=%d", counts["Makefile"], counts["Dockerfile"])
 	}
 }
