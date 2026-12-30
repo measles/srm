@@ -6,14 +6,14 @@ A simple, self-contained **Go** web application built with **Gin** and backed by
 
 ## Features
 
-- **Stateless HS256 JWT authentication** (pure Go standard library, zero external JWT libraries) backed by two TOML-configured accounts (`admin` and `user`) and domain-separated access/refresh signing keys:
+- **Stateless HS256 JWT authentication** (pure Go stdlib, zero external JWT libraries) backed by TOML-configured role accounts (`[[auth.admins]]` and optional `[[auth.users]]`) and domain-separated access/refresh signing keys:
   - **Access (auth) token:** short-lived JWT, TTL up to **15 minutes max** (default `15m`).
   - **Refresh (renew) token:** sliding JWT, TTL up to **2 hours max** (default `2h`); renewing issues both a fresh access token and a fresh refresh token.
   - **JSON API:** `Authorization: Bearer <access_token>` with `POST /api/v1/auth/login` and `POST /api/v1/auth/refresh`.
   - **Web UI:** Embedded `/login` page setting `HttpOnly; SameSite=Lax` JWT cookies (`rm_access_token`, `rm_refresh_token`), transparent sliding renewal when an access cookie expires while the refresh cookie is valid, and a **Log off** button (`POST /ui/logout`).
 - **Role-based permissions:**
-  - **Admin:** Create, edit (even while booked), and delete (only while `available`) resources; book resources; force-release any active booking.
-  - **User:** View resources, book `available` resources, and release own bookings.
+  - **Admin:** Create, edit (even while booked), and delete (only while `available`) resources; book resources; force-release any active booking (including bookings held by other admins or users).
+  - **User:** View resources, book `available` resources, and release only their own bookings (not bookings held by other users).
   - `booked_by` is always derived from the verified JWT `sub` claim (never client-supplied).
 - **Duration-based leases:** Supply positive durations such as `30s`, `45m`, `2h`, `1h30m`, `1d`, or `2d12h` (lease starts immediately in UTC). Leases expire automatically when their period ends and can also be released manually.
 - **Dual interface:** Server-rendered HTML dashboard at `/` (`//go:embed`, zero external CDNs) plus JSON REST API at `/api/v1/resources` and public `GET /health`.
@@ -44,21 +44,33 @@ jwt_secret = "change-me-use-a-long-random-secret-at-least-32-chars"
 access_ttl = "15m"
 refresh_ttl = "2h"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "change-me-admin"
 
-[auth.user]
+# Additional admins can be added by repeating [[auth.admins]]:
+# [[auth.admins]]
+# username = "admin2"
+# password = "change-me-admin2"
+
+[[auth.users]]
 username = "user"
 password = "change-me-user"
+
+# Additional users can be added by repeating [[auth.users]]:
+# [[auth.users]]
+# username = "user2"
+# password = "change-me-user2"
 ```
 
 Validation rules:
 - Config path resolution order: `-config <path>` CLI flag → `RM_CONFIG` environment variable → `./config.toml`.
 - `auth.jwt_secret` is required and must be at least **32 characters**.
-- `auth.access_ttl` defaults to `15m` and must be within `(0, 15m]` (`>= 1s`).
-- `auth.refresh_ttl` defaults to `2h`, must be within `(0, 2h]` (`>= 1s`), and must be `>= auth.access_ttl`.
-- Unknown TOML keys, empty fields, or colliding usernames fail fast on startup. The parent directory of `db_path` is created automatically.
+- `auth.access_ttl` defaults to `15m` and must be within `[1s, 15m]`.
+- `auth.refresh_ttl` defaults to `2h`, must be within `[1s, 2h]`, and must be `>= auth.access_ttl`.
+- At least one admin account (`[[auth.admins]]`) is required; regular user accounts (`[[auth.users]]`) are optional (`>= 0`).
+- Every account must have a non-empty `username` and `password`, and all usernames must be globally distinct across both `[[auth.admins]]` and `[[auth.users]]`.
+- Unknown TOML keys (including legacy `[auth.admin]` and `[auth.user]` tables), empty fields, or colliding usernames fail fast on startup. The parent directory of `db_path` is created automatically.
 
 ## Makefile Targets
 
@@ -184,7 +196,7 @@ podman run --rm -p 8080:8080 \
 
 Once running on `http://localhost:8080`:
 
-- **Web UI:** Open `http://localhost:8080/` in a browser (redirects to `/login` when signed out), sign in with the `admin` or `user` credentials from `config.toml`, and use the **Log off** button in the top-right header to sign out or switch accounts.
+- **Web UI:** Open `http://localhost:8080/` in a browser (redirects to `/login` when signed out), sign in with any configured `admin` or `user` account from `config.toml`, and use the **Log off** button in the top-right header to sign out or switch accounts.
 - **Health check (public):**
   ```bash
   curl -s http://localhost:8080/health

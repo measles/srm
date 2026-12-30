@@ -37,13 +37,13 @@ func validJWTAuthConfig() config.AuthConfig {
 		JWTSecret:  testJWTSecret,
 		AccessTTL:  "15m",
 		RefreshTTL: "2h",
-		Admin: config.Credentials{
-			Username: "admin",
-			Password: "admin-secret-password",
+		Admins: []config.Credentials{
+			{Username: "admin", Password: "admin-secret-password"},
+			{Username: "admin2", Password: "admin2-secret-password"},
 		},
-		User: config.Credentials{
-			Username: "user",
-			Password: "user-secret-password",
+		Users: []config.Credentials{
+			{Username: "user", Password: "user-secret-password"},
+			{Username: "user2", Password: "user2-secret-password"},
 		},
 	}
 }
@@ -177,24 +177,81 @@ func TestNewTokenManagerValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("trims usernames and preserves passwords", func(t *testing.T) {
+	t.Run("trims usernames and preserves passwords across multiple entries", func(t *testing.T) {
 		cfg := validJWTAuthConfig()
-		cfg.Admin.Username = "  ops-admin  "
-		cfg.Admin.Password = " pass with spaces "
-		cfg.User.Username = "  ops-user  "
-		cfg.User.Password = " user pass "
+		cfg.Admins[0].Username = "  ops-admin  "
+		cfg.Admins[0].Password = " pass with spaces "
+		cfg.Admins[1].Username = "  sec-admin  "
+		cfg.Admins[1].Password = " sec pass "
+		cfg.Users[0].Username = "  ops-user  "
+		cfg.Users[0].Password = " user pass "
+		cfg.Users[1].Username = "  qa-user  "
+		cfg.Users[1].Password = " qa pass "
 
 		tm, err := NewTokenManager(cfg)
 		if err != nil {
 			t.Fatalf("NewTokenManager() unexpected error: %v", err)
 		}
-		p, ok := tm.Authenticate("ops-admin", " pass with spaces ")
-		if !ok || p.Username != "ops-admin" || p.Role != RoleAdmin {
-			t.Errorf("Authenticate(admin) = (%+v, %v), want (ops-admin/admin, true)", p, ok)
+		for _, tc := range []struct {
+			u, p string
+			role Role
+		}{
+			{"ops-admin", " pass with spaces ", RoleAdmin},
+			{"sec-admin", " sec pass ", RoleAdmin},
+			{"ops-user", " user pass ", RoleUser},
+			{"qa-user", " qa pass ", RoleUser},
+		} {
+			got, ok := tm.Authenticate(tc.u, tc.p)
+			if !ok || got.Username != tc.u || got.Role != tc.role {
+				t.Errorf("Authenticate(%q) = (%+v, %v), want (%s/%s, true)", tc.u, got, ok, tc.u, tc.role)
+			}
 		}
-		p, ok = tm.Authenticate("ops-user", " user pass ")
-		if !ok || p.Username != "ops-user" || p.Role != RoleUser {
-			t.Errorf("Authenticate(user) = (%+v, %v), want (ops-user/user, true)", p, ok)
+	})
+
+	t.Run("admin-only config with zero users succeeds", func(t *testing.T) {
+		cfg := validJWTAuthConfig()
+		cfg.Users = nil
+
+		tm, err := NewTokenManager(cfg)
+		if err != nil {
+			t.Fatalf("NewTokenManager(admin-only) unexpected error: %v", err)
+		}
+		p, ok := tm.Authenticate("admin", "admin-secret-password")
+		if !ok || p != (Principal{Username: "admin", Role: RoleAdmin}) {
+			t.Fatalf("Authenticate(admin) = (%+v, %v), want (admin/admin, true)", p, ok)
+		}
+		if _, ok := tm.Authenticate("user", "user-secret-password"); ok {
+			t.Errorf("Authenticate(user) unexpectedly succeeded in admin-only manager")
+		}
+		if _, err := tm.IssueTokenPair(Principal{Username: "user", Role: RoleUser}); !errors.Is(err, ErrInvalidToken) {
+			t.Errorf("IssueTokenPair(user) err = %v, want ErrInvalidToken", err)
+		}
+	})
+
+	t.Run("defensive copy isolates TokenManager from caller slice mutation", func(t *testing.T) {
+		cfg := validJWTAuthConfig()
+		tm, err := NewTokenManager(cfg)
+		if err != nil {
+			t.Fatalf("NewTokenManager() unexpected error: %v", err)
+		}
+
+		// Mutate caller slices after construction.
+		cfg.Admins[0].Username = "mutated-admin"
+		cfg.Admins[0].Password = "mutated-password"
+		cfg.Users[0].Username = "mutated-user"
+		cfg.Users[0].Password = "mutated-user-password"
+
+		if p, ok := tm.Authenticate("admin", "admin-secret-password"); !ok || p.Username != "admin" || p.Role != RoleAdmin {
+			t.Errorf("original admin should still authenticate after caller slice mutation, got (%+v, %v)", p, ok)
+		}
+		if _, ok := tm.Authenticate("mutated-admin", "mutated-password"); ok {
+			t.Errorf("mutated admin must not authenticate")
+		}
+		if p, ok := tm.Authenticate("user", "user-secret-password"); !ok || p.Username != "user" || p.Role != RoleUser {
+			t.Errorf("original user should still authenticate after caller slice mutation, got (%+v, %v)", p, ok)
+		}
+		if _, ok := tm.Authenticate("mutated-user", "mutated-user-password"); ok {
+			t.Errorf("mutated user must not authenticate")
 		}
 	})
 
@@ -261,33 +318,67 @@ func TestNewTokenManagerValidation(t *testing.T) {
 				},
 			},
 			{
-				name:   "empty admin username",
-				mutate: func(c *config.AuthConfig) { c.Admin.Username = "   " },
+				name:   "zero admins",
+				mutate: func(c *config.AuthConfig) { c.Admins = nil },
 			},
 			{
-				name:   "empty admin password",
-				mutate: func(c *config.AuthConfig) { c.Admin.Password = "   " },
+				name:   "empty admin[0] username",
+				mutate: func(c *config.AuthConfig) { c.Admins[0].Username = "   " },
 			},
 			{
-				name:   "empty user username",
-				mutate: func(c *config.AuthConfig) { c.User.Username = "" },
+				name:   "empty admin[1] username",
+				mutate: func(c *config.AuthConfig) { c.Admins[1].Username = "" },
 			},
 			{
-				name:   "empty user password",
-				mutate: func(c *config.AuthConfig) { c.User.Password = "\t" },
+				name:   "empty admin[0] password",
+				mutate: func(c *config.AuthConfig) { c.Admins[0].Password = "   " },
 			},
 			{
-				name: "colliding usernames exact",
+				name:   "empty admin[1] password",
+				mutate: func(c *config.AuthConfig) { c.Admins[1].Password = "\t" },
+			},
+			{
+				name:   "empty user[0] username",
+				mutate: func(c *config.AuthConfig) { c.Users[0].Username = "" },
+			},
+			{
+				name:   "empty user[1] username",
+				mutate: func(c *config.AuthConfig) { c.Users[1].Username = "  " },
+			},
+			{
+				name:   "empty user[0] password",
+				mutate: func(c *config.AuthConfig) { c.Users[0].Password = "\t" },
+			},
+			{
+				name:   "empty user[1] password",
+				mutate: func(c *config.AuthConfig) { c.Users[1].Password = "" },
+			},
+			{
+				name: "colliding usernames admin-user exact",
 				mutate: func(c *config.AuthConfig) {
-					c.Admin.Username = "same"
-					c.User.Username = "same"
+					c.Admins[0].Username = "same"
+					c.Users[0].Username = "same"
 				},
 			},
 			{
-				name: "colliding usernames with whitespace",
+				name: "colliding usernames admin-user with whitespace",
 				mutate: func(c *config.AuthConfig) {
-					c.Admin.Username = "  same  "
-					c.User.Username = "same"
+					c.Admins[0].Username = "  same  "
+					c.Users[1].Username = "same"
+				},
+			},
+			{
+				name: "colliding usernames admin-admin with whitespace",
+				mutate: func(c *config.AuthConfig) {
+					c.Admins[0].Username = "dup"
+					c.Admins[1].Username = " dup "
+				},
+			},
+			{
+				name: "colliding usernames user-user with whitespace",
+				mutate: func(c *config.AuthConfig) {
+					c.Users[0].Username = "dup"
+					c.Users[1].Username = "\tdup\t"
 				},
 			},
 		}
@@ -302,7 +393,14 @@ func TestNewTokenManagerValidation(t *testing.T) {
 					t.Fatalf("NewTokenManager() expected error for %s, got nil", tc.name)
 				}
 				errMsg := err.Error()
-				forbidden := append([]string{testJWTSecret, cfg.Admin.Password, cfg.User.Password}, tc.noLeak...)
+				forbidden := []string{testJWTSecret}
+				for _, a := range cfg.Admins {
+					forbidden = append(forbidden, a.Password)
+				}
+				for _, u := range cfg.Users {
+					forbidden = append(forbidden, u.Password)
+				}
+				forbidden = append(forbidden, tc.noLeak...)
 				for _, secret := range forbidden {
 					if strings.TrimSpace(secret) != "" && strings.Contains(errMsg, secret) {
 						t.Errorf("error leaked sensitive secret %q: %q", secret, errMsg)
@@ -334,11 +432,25 @@ func TestTokenManagerAuthenticate(t *testing.T) {
 			want:     Principal{Username: "admin", Role: RoleAdmin},
 		},
 		{
+			name:     "valid admin2",
+			username: "admin2",
+			password: "admin2-secret-password",
+			wantOK:   true,
+			want:     Principal{Username: "admin2", Role: RoleAdmin},
+		},
+		{
 			name:     "valid user",
 			username: "user",
 			password: "user-secret-password",
 			wantOK:   true,
 			want:     Principal{Username: "user", Role: RoleUser},
+		},
+		{
+			name:     "valid user2",
+			username: "user2",
+			password: "user2-secret-password",
+			wantOK:   true,
+			want:     Principal{Username: "user2", Role: RoleUser},
 		},
 		{
 			name:     "wrong admin password",
@@ -368,6 +480,30 @@ func TestTokenManagerAuthenticate(t *testing.T) {
 			name:     "cross-account user username with admin password",
 			username: "user",
 			password: "admin-secret-password",
+			wantOK:   false,
+		},
+		{
+			name:     "same-role cross-account admin with admin2 password",
+			username: "admin",
+			password: "admin2-secret-password",
+			wantOK:   false,
+		},
+		{
+			name:     "same-role cross-account admin2 with admin password",
+			username: "admin2",
+			password: "admin-secret-password",
+			wantOK:   false,
+		},
+		{
+			name:     "same-role cross-account user with user2 password",
+			username: "user",
+			password: "user2-secret-password",
+			wantOK:   false,
+		},
+		{
+			name:     "same-role cross-account user2 with user password",
+			username: "user2",
+			password: "user-secret-password",
 			wantOK:   false,
 		},
 		{
@@ -406,11 +542,13 @@ func TestIssueAndVerifyTokenPairHappyPath(t *testing.T) {
 
 	principals := []Principal{
 		{Username: "admin", Role: RoleAdmin},
+		{Username: "admin2", Role: RoleAdmin},
 		{Username: "user", Role: RoleUser},
+		{Username: "user2", Role: RoleUser},
 	}
 
 	for _, want := range principals {
-		t.Run(string(want.Role), func(t *testing.T) {
+		t.Run(want.Username+"_"+string(want.Role), func(t *testing.T) {
 			pair, err := tm.IssueTokenPair(want)
 			if err != nil {
 				t.Fatalf("IssueTokenPair(%+v) unexpected error: %v", want, err)
@@ -491,7 +629,9 @@ func TestIssueTokenPairRejectsUnknownPrincipal(t *testing.T) {
 		{Username: "unknown", Role: RoleAdmin},
 		{Username: "unknown", Role: RoleUser},
 		{Username: "admin", Role: RoleUser},
+		{Username: "admin2", Role: RoleUser},
 		{Username: "user", Role: RoleAdmin},
+		{Username: "user2", Role: RoleAdmin},
 		{Username: "admin", Role: Role("superadmin")},
 	}
 
@@ -822,20 +962,26 @@ func TestTokenManagerConcurrencyRace(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*iterations)
 
+	accounts := []struct {
+		user string
+		pass string
+		role Role
+	}{
+		{"admin", "admin-secret-password", RoleAdmin},
+		{"admin2", "admin2-secret-password", RoleAdmin},
+		{"user", "user-secret-password", RoleUser},
+		{"user2", "user2-secret-password", RoleUser},
+	}
+
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			user, pass := "user", "user-secret-password"
-			expectedRole := RoleUser
-			if id%2 == 0 {
-				user, pass = "admin", "admin-secret-password"
-				expectedRole = RoleAdmin
-			}
+			acct := accounts[id%len(accounts)]
 
 			for i := 0; i < iterations; i++ {
-				p, ok := tm.Authenticate(user, pass)
-				if !ok || p.Username != user || p.Role != expectedRole {
+				p, ok := tm.Authenticate(acct.user, acct.pass)
+				if !ok || p.Username != acct.user || p.Role != acct.role {
 					errCh <- errors.New("unexpected authenticate failure")
 					return
 				}

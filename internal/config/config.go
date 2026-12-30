@@ -52,16 +52,16 @@ type Credentials struct {
 	Password string `toml:"password"`
 }
 
-// AuthConfig holds the JWT signing configuration and the two distinct role accounts.
+// AuthConfig holds the JWT signing configuration and configured role accounts.
 type AuthConfig struct {
-	JWTSecret  string      `toml:"jwt_secret"`
-	AccessTTL  string      `toml:"access_ttl"`
-	RefreshTTL string      `toml:"refresh_ttl"`
-	Admin      Credentials `toml:"admin"`
-	User       Credentials `toml:"user"`
+	JWTSecret  string        `toml:"jwt_secret"`
+	AccessTTL  string        `toml:"access_ttl"`
+	RefreshTTL string        `toml:"refresh_ttl"`
+	Admins     []Credentials `toml:"admins"`
+	Users      []Credentials `toml:"users"`
 }
 
-// AccessTokenTTL parses and validates the access token lifetime (default 15m, max 15m).
+// AccessTokenTTL parses and validates the access token lifetime (default 15m, min 1s, max 15m).
 func (a AuthConfig) AccessTokenTTL() (time.Duration, error) {
 	raw := strings.TrimSpace(a.AccessTTL)
 	if raw == "" {
@@ -71,13 +71,16 @@ func (a AuthConfig) AccessTokenTTL() (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("auth.access_ttl: %w", err)
 	}
+	if d < time.Second {
+		return 0, errors.New("auth.access_ttl must be at least 1s")
+	}
 	if d > MaxAccessTTL {
 		return 0, fmt.Errorf("auth.access_ttl must not exceed %s", MaxAccessTTL)
 	}
 	return d, nil
 }
 
-// RefreshTokenTTL parses and validates the refresh token lifetime (default 2h, max 2h).
+// RefreshTokenTTL parses and validates the refresh token lifetime (default 2h, min 1s, max 2h).
 func (a AuthConfig) RefreshTokenTTL() (time.Duration, error) {
 	raw := strings.TrimSpace(a.RefreshTTL)
 	if raw == "" {
@@ -87,10 +90,69 @@ func (a AuthConfig) RefreshTokenTTL() (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("auth.refresh_ttl: %w", err)
 	}
+	if d < time.Second {
+		return 0, errors.New("auth.refresh_ttl must be at least 1s")
+	}
 	if d > MaxRefreshTTL {
 		return 0, fmt.Errorf("auth.refresh_ttl must not exceed %s", MaxRefreshTTL)
 	}
 	return d, nil
+}
+
+// Validate checks JWT secret/TTL bounds, minimum admin count, non-empty credentials,
+// and global username uniqueness across all configured accounts without leaking secrets.
+func (a AuthConfig) Validate() error {
+	if strings.TrimSpace(a.JWTSecret) == "" {
+		return errors.New("auth.jwt_secret must not be empty")
+	}
+	if len(a.JWTSecret) < MinJWTSecretLen {
+		return fmt.Errorf("auth.jwt_secret must be at least %d characters", MinJWTSecretLen)
+	}
+	accessTTL, err := a.AccessTokenTTL()
+	if err != nil {
+		return err
+	}
+	refreshTTL, err := a.RefreshTokenTTL()
+	if err != nil {
+		return err
+	}
+	if refreshTTL < accessTTL {
+		return errors.New("auth.refresh_ttl must be greater than or equal to auth.access_ttl")
+	}
+	if len(a.Admins) == 0 {
+		return errors.New("auth.admins must contain at least one admin account")
+	}
+
+	seen := make(map[string]string, len(a.Admins)+len(a.Users))
+	for i, admin := range a.Admins {
+		u := strings.TrimSpace(admin.Username)
+		if u == "" {
+			return fmt.Errorf("auth.admins[%d].username must not be empty", i)
+		}
+		if strings.TrimSpace(admin.Password) == "" {
+			return fmt.Errorf("auth.admins[%d].password must not be empty", i)
+		}
+		label := fmt.Sprintf("auth.admins[%d]", i)
+		if prev, dup := seen[u]; dup {
+			return fmt.Errorf("duplicate username %q in %s and %s: all usernames must be distinct", u, label, prev)
+		}
+		seen[u] = label
+	}
+	for i, user := range a.Users {
+		u := strings.TrimSpace(user.Username)
+		if u == "" {
+			return fmt.Errorf("auth.users[%d].username must not be empty", i)
+		}
+		if strings.TrimSpace(user.Password) == "" {
+			return fmt.Errorf("auth.users[%d].password must not be empty", i)
+		}
+		label := fmt.Sprintf("auth.users[%d]", i)
+		if prev, dup := seen[u]; dup {
+			return fmt.Errorf("duplicate username %q in %s and %s: all usernames must be distinct", u, label, prev)
+		}
+		seen[u] = label
+	}
+	return nil
 }
 
 // Config holds the runtime configuration loaded from config.toml.
@@ -145,8 +207,12 @@ func Load(path string) (Config, error) {
 	if cfg.Auth.RefreshTTL == "" {
 		cfg.Auth.RefreshTTL = "2h"
 	}
-	cfg.Auth.Admin.Username = strings.TrimSpace(cfg.Auth.Admin.Username)
-	cfg.Auth.User.Username = strings.TrimSpace(cfg.Auth.User.Username)
+	for i := range cfg.Auth.Admins {
+		cfg.Auth.Admins[i].Username = strings.TrimSpace(cfg.Auth.Admins[i].Username)
+	}
+	for i := range cfg.Auth.Users {
+		cfg.Auth.Users[i].Username = strings.TrimSpace(cfg.Auth.Users[i].Username)
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("invalid config %q: %w", path, err)
@@ -163,37 +229,5 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
 		return errors.New("db_path must not be empty")
 	}
-	if strings.TrimSpace(c.Auth.JWTSecret) == "" {
-		return errors.New("auth.jwt_secret must not be empty")
-	}
-	if len(c.Auth.JWTSecret) < MinJWTSecretLen {
-		return fmt.Errorf("auth.jwt_secret must be at least %d characters", MinJWTSecretLen)
-	}
-	accessTTL, err := c.Auth.AccessTokenTTL()
-	if err != nil {
-		return err
-	}
-	refreshTTL, err := c.Auth.RefreshTokenTTL()
-	if err != nil {
-		return err
-	}
-	if refreshTTL < accessTTL {
-		return errors.New("auth.refresh_ttl must be greater than or equal to auth.access_ttl")
-	}
-	if strings.TrimSpace(c.Auth.Admin.Username) == "" {
-		return errors.New("auth.admin.username must not be empty")
-	}
-	if strings.TrimSpace(c.Auth.Admin.Password) == "" {
-		return errors.New("auth.admin.password must not be empty")
-	}
-	if strings.TrimSpace(c.Auth.User.Username) == "" {
-		return errors.New("auth.user.username must not be empty")
-	}
-	if strings.TrimSpace(c.Auth.User.Password) == "" {
-		return errors.New("auth.user.password must not be empty")
-	}
-	if strings.TrimSpace(c.Auth.Admin.Username) == strings.TrimSpace(c.Auth.User.Username) {
-		return errors.New("auth.admin.username and auth.user.username must be distinct")
-	}
-	return nil
+	return c.Auth.Validate()
 }

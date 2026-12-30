@@ -100,9 +100,17 @@ func TestAPIMiddlewareValidBearer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueTokenPair(admin): %v", err)
 	}
+	admin2Pair, err := tm.IssueTokenPair(Principal{Username: "admin2", Role: RoleAdmin})
+	if err != nil {
+		t.Fatalf("IssueTokenPair(admin2): %v", err)
+	}
 	userPair, err := tm.IssueTokenPair(Principal{Username: "user", Role: RoleUser})
 	if err != nil {
 		t.Fatalf("IssueTokenPair(user): %v", err)
+	}
+	user2Pair, err := tm.IssueTokenPair(Principal{Username: "user2", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("IssueTokenPair(user2): %v", err)
 	}
 
 	cases := []struct {
@@ -116,9 +124,19 @@ func TestAPIMiddlewareValidBearer(t *testing.T) {
 			want:   Principal{Username: "admin", Role: RoleAdmin},
 		},
 		{
+			name:   "admin2 Bearer token",
+			header: "Bearer " + admin2Pair.AccessToken,
+			want:   Principal{Username: "admin2", Role: RoleAdmin},
+		},
+		{
 			name:   "user Bearer token",
 			header: "Bearer " + userPair.AccessToken,
 			want:   Principal{Username: "user", Role: RoleUser},
+		},
+		{
+			name:   "user2 Bearer token",
+			header: "Bearer " + user2Pair.AccessToken,
+			want:   Principal{Username: "user2", Role: RoleUser},
 		},
 		{
 			name:   "lowercase bearer scheme accepted",
@@ -279,6 +297,48 @@ func TestWebMiddlewareAndResolveWebPrincipal(t *testing.T) {
 		}
 		if setCookies := w.Result().Cookies(); len(setCookies) != 0 {
 			t.Errorf("expected no Set-Cookie headers when access token is still valid, got %d", len(setCookies))
+		}
+	})
+
+	t.Run("valid access cookies attach distinct principals for multiple admins and users", func(t *testing.T) {
+		now := t0
+		tm, err := NewTokenManager(validJWTAuthConfig(), WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewTokenManager: %v", err)
+		}
+
+		for _, want := range []Principal{
+			{Username: "admin", Role: RoleAdmin},
+			{Username: "admin2", Role: RoleAdmin},
+			{Username: "user", Role: RoleUser},
+			{Username: "user2", Role: RoleUser},
+		} {
+			pair, err := tm.IssueTokenPair(want)
+			if err != nil {
+				t.Fatalf("IssueTokenPair(%+v): %v", want, err)
+			}
+
+			r := gin.New()
+			r.Use(WebMiddleware(tm))
+			var got Principal
+			var gotOK bool
+			r.GET("/", func(c *gin.Context) {
+				got, gotOK = FromContext(c)
+				c.String(http.StatusOK, "dashboard")
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: pair.AccessToken})
+			req.AddCookie(&http.Cookie{Name: RefreshCookieName, Value: pair.RefreshToken})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: status = %d, want 200", want.Username, w.Code)
+			}
+			if !gotOK || got != want {
+				t.Errorf("%s: FromContext = (%+v, %v), want (%+v, true)", want.Username, got, gotOK, want)
+			}
 		}
 	})
 
@@ -514,9 +574,17 @@ func TestRequireAdminWithJWTMiddlewares(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueTokenPair(admin): %v", err)
 	}
+	admin2Pair, err := tm.IssueTokenPair(Principal{Username: "admin2", Role: RoleAdmin})
+	if err != nil {
+		t.Fatalf("IssueTokenPair(admin2): %v", err)
+	}
 	userPair, err := tm.IssueTokenPair(Principal{Username: "user", Role: RoleUser})
 	if err != nil {
 		t.Fatalf("IssueTokenPair(user): %v", err)
+	}
+	user2Pair, err := tm.IssueTokenPair(Principal{Username: "user2", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("IssueTokenPair(user2): %v", err)
 	}
 
 	r := gin.New()
@@ -530,52 +598,60 @@ func TestRequireAdminWithJWTMiddlewares(t *testing.T) {
 	})
 
 	t.Run("API admin allowed", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/resources", nil)
-		req.Header.Set("Authorization", "Bearer "+adminPair.AccessToken)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusCreated {
-			t.Fatalf("status = %d, want 201", w.Code)
+		for _, tok := range []string{adminPair.AccessToken, admin2Pair.AccessToken} {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/resources", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201", w.Code)
+			}
 		}
 	})
 
 	t.Run("API user forbidden with JSON error", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/resources", nil)
-		req.Header.Set("Authorization", "Bearer "+userPair.AccessToken)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("status = %d, want 403", w.Code)
-		}
-		var errResp model.ErrorResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
-			t.Fatalf("expected JSON ErrorResponse, got %q", w.Body.String())
-		}
-		if errResp.Error == "" {
-			t.Errorf("expected non-empty error message")
+		for _, tok := range []string{userPair.AccessToken, user2Pair.AccessToken} {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/resources", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", w.Code)
+			}
+			var errResp model.ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("expected JSON ErrorResponse, got %q", w.Body.String())
+			}
+			if errResp.Error == "" {
+				t.Errorf("expected non-empty error message")
+			}
 		}
 	})
 
 	t.Run("Web admin allowed", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/ui/resources", nil)
-		req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: adminPair.AccessToken})
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusSeeOther {
-			t.Fatalf("status = %d, want 303", w.Code)
+		for _, tok := range []string{adminPair.AccessToken, admin2Pair.AccessToken} {
+			req := httptest.NewRequest(http.MethodPost, "/ui/resources", nil)
+			req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: tok})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d, want 303", w.Code)
+			}
 		}
 	})
 
 	t.Run("Web user forbidden with text/plain error", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/ui/resources", nil)
-		req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: userPair.AccessToken})
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("status = %d, want 403", w.Code)
-		}
-		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
-			t.Errorf("Content-Type = %q, want text/plain", ct)
+		for _, tok := range []string{userPair.AccessToken, user2Pair.AccessToken} {
+			req := httptest.NewRequest(http.MethodPost, "/ui/resources", nil)
+			req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: tok})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", w.Code)
+			}
+			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+				t.Errorf("Content-Type = %q, want text/plain", ct)
+			}
 		}
 	})
 

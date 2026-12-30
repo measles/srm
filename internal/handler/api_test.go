@@ -38,11 +38,15 @@ import (
 )
 
 const (
-	apiAdminUser = "admin"
-	apiAdminPass = "admin-secret-pw"
-	apiUserUser  = "user"
-	apiUserPass  = "user-secret-pw"
-	apiJWTSecret = "handler-test-jwt-secret-key-at-least-32-chars!"
+	apiAdminUser  = "admin"
+	apiAdminPass  = "admin-secret-pw"
+	apiAdmin2User = "admin2"
+	apiAdmin2Pass = "admin2-secret-pw"
+	apiUserUser   = "user"
+	apiUserPass   = "user-secret-pw"
+	apiUser2User  = "user2"
+	apiUser2Pass  = "user2-secret-pw"
+	apiJWTSecret  = "handler-test-jwt-secret-key-at-least-32-chars!"
 )
 
 func init() {
@@ -97,8 +101,14 @@ func newTestEnv(t *testing.T) *testEnv {
 		JWTSecret:  apiJWTSecret,
 		AccessTTL:  "15m",
 		RefreshTTL: "2h",
-		Admin:      config.Credentials{Username: apiAdminUser, Password: apiAdminPass},
-		User:       config.Credentials{Username: apiUserUser, Password: apiUserPass},
+		Admins: []config.Credentials{
+			{Username: apiAdminUser, Password: apiAdminPass},
+			{Username: apiAdmin2User, Password: apiAdmin2Pass},
+		},
+		Users: []config.Credentials{
+			{Username: apiUserUser, Password: apiUserPass},
+			{Username: apiUser2User, Password: apiUser2Pass},
+		},
 	}
 	tm, err := auth.NewTokenManager(authCfg, auth.WithClock(clk.Now))
 	if err != nil {
@@ -923,5 +933,77 @@ func TestAPIDeviceIconCreateAndUpdate(t *testing.T) {
 	bookedUpdated := decodeResource(t, rec)
 	if bookedUpdated.Icon != model.IconSmartphone || bookedUpdated.State != model.StateBooked || bookedUpdated.Booking == nil || bookedUpdated.Booking.BookedBy != apiUserUser {
 		t.Errorf("PUT icon while booked = %+v, want smartphone icon with active user booking", bookedUpdated)
+	}
+}
+
+func TestAPIMultiUserAuthorization(t *testing.T) {
+	env := newTestEnv(t)
+	adminTok := env.loginAPI(t, apiAdminUser, apiAdminPass).AccessToken
+	admin2Tok := env.loginAPI(t, apiAdmin2User, apiAdmin2Pass).AccessToken
+	userTok := env.loginAPI(t, apiUserUser, apiUserPass).AccessToken
+	user2Tok := env.loginAPI(t, apiUser2User, apiUser2Pass).AccessToken
+
+	// admin2 can create resources.
+	created := decodeResource(t, env.doJSONBearer(http.MethodPost, "/api/v1/resources", `{"name":"MultiUser Box","description":"Initial"}`, admin2Tok))
+	idPath := fmt.Sprintf("/api/v1/resources/%d", created.ID)
+	bookPath := idPath + "/book"
+	releasePath := idPath + "/release"
+
+	// admin2 can update resources.
+	rec := env.doJSONBearer(http.MethodPut, idPath, `{"name":"MultiUser Box v2","description":"Updated by admin2"}`, admin2Tok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin2 PUT status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// user books resource -> booked_by == "user".
+	rec = env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"2h"}`, userTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("user POST book status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	booked := decodeResource(t, rec)
+	if booked.State != model.StateBooked || booked.Booking == nil || booked.Booking.BookedBy != apiUserUser {
+		t.Fatalf("booked = %+v, want booked_by=%q", booked, apiUserUser)
+	}
+
+	// user2 gets 403 Forbidden trying to release user's booking.
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", user2Tok)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("user2 release user booking status = %d, want 403 (body=%q)", rec.Code, rec.Body.String())
+	}
+	decodeErrorResponse(t, rec)
+
+	// user can release own booking -> 200.
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", userTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("user release own booking status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// admin books resource; admin2 can force-release admin's booking.
+	rec = env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"1h"}`, adminTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin POST book status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", admin2Tok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin2 force-release admin booking status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if released := decodeResource(t, rec); released.State != model.StateAvailable || released.Booking != nil {
+		t.Fatalf("after admin2 force-release got %+v, want available", released)
+	}
+
+	// user books again; admin2 can force-release any regular user's booking.
+	rec = env.doJSONBearer(http.MethodPost, bookPath, `{"duration":"30m"}`, userTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("user re-book status = %d, want 200", rec.Code)
+	}
+	rec = env.doJSONBearer(http.MethodPost, releasePath, "", admin2Tok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin2 force-release user booking status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// admin2 can delete resources.
+	rec = env.doJSONBearer(http.MethodDelete, idPath, "", admin2Tok)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("admin2 DELETE status = %d, want 204 (body=%q)", rec.Code, rec.Body.String())
 	}
 }

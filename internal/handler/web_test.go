@@ -1300,3 +1300,98 @@ func TestWebCopyrightFooterAndNoExternalAssets(t *testing.T) {
 		}
 	})
 }
+
+func TestWebMultiUserBookingVisibilityAndForceRelease(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	res, err := env.store.Create(ctx, "Shared Lab Node", "Multi-user web test", model.IconChip)
+	if err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+	bookPath := fmt.Sprintf("/ui/resources/%d/book", res.ID)
+	releasePath := fmt.Sprintf("/ui/resources/%d/release", res.ID)
+
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	admin2Cookies := env.loginWeb(t, apiAdmin2User, apiAdmin2Pass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
+	user2Cookies := env.loginWeb(t, apiUser2User, apiUser2Pass)
+
+	// user books resource.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {"2h"}}, userCookies), "msg")
+
+	// user2 sees "Booked by <strong>user</strong>" with NO Release button and gets 403 on POST release.
+	user2Rec := env.doWeb(http.MethodGet, "/", nil, user2Cookies)
+	if user2Rec.Code != http.StatusOK {
+		t.Fatalf("user2 GET / status = %d, want 200", user2Rec.Code)
+	}
+	user2HTML := user2Rec.Body.String()
+	for _, want := range []string{
+		"Signed in as <strong>user2</strong>",
+		"Booked by <strong>user</strong>",
+	} {
+		if !strings.Contains(user2HTML, want) {
+			t.Errorf("user2 HTML missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		fmt.Sprintf(`action="%s"`, releasePath),
+		">Release</button>",
+		">Force Release</button>",
+	} {
+		if strings.Contains(user2HTML, forbidden) {
+			t.Errorf("user2 HTML unexpectedly contains %q", forbidden)
+		}
+	}
+
+	forbidRec := env.doWeb(http.MethodPost, releasePath, nil, user2Cookies)
+	if forbidRec.Code != http.StatusForbidden {
+		t.Fatalf("user2 POST %s status = %d, want 403", releasePath, forbidRec.Code)
+	}
+	stillUserBooked, err := env.store.Get(ctx, res.ID)
+	if err != nil || stillUserBooked.State != model.StateBooked || stillUserBooked.Booking.BookedBy != apiUserUser {
+		t.Fatalf("user booking altered after user2 forbidden release: %+v (err=%v)", stillUserBooked, err)
+	}
+
+	// user releases own booking.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, userCookies), "msg")
+
+	// admin books resource.
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, bookPath, url.Values{"duration": {"1h"}}, adminCookies), "msg")
+
+	// admin sees "Release" (not "Force Release").
+	adminRec := env.doWeb(http.MethodGet, "/", nil, adminCookies)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin GET / status = %d, want 200", adminRec.Code)
+	}
+	adminHTML := adminRec.Body.String()
+	if !strings.Contains(adminHTML, fmt.Sprintf(`action="%s"`, releasePath)) || !strings.Contains(adminHTML, ">Release</button>") {
+		t.Errorf("admin HTML missing Release button for own booking")
+	}
+	if strings.Contains(adminHTML, ">Force Release</button>") {
+		t.Errorf("admin HTML should not show Force Release for own booking")
+	}
+
+	// admin2 sees "Force Release" and can release admin's booking.
+	admin2Rec := env.doWeb(http.MethodGet, "/", nil, admin2Cookies)
+	if admin2Rec.Code != http.StatusOK {
+		t.Fatalf("admin2 GET / status = %d, want 200", admin2Rec.Code)
+	}
+	admin2HTML := admin2Rec.Body.String()
+	for _, want := range []string{
+		"Signed in as <strong>admin2</strong>",
+		"Booked by <strong>admin</strong>",
+		fmt.Sprintf(`action="%s"`, releasePath),
+		">Force Release</button>",
+	} {
+		if !strings.Contains(admin2HTML, want) {
+			t.Errorf("admin2 HTML missing %q", want)
+		}
+	}
+
+	assertRedirectWithParam(t, env.doWeb(http.MethodPost, releasePath, nil, admin2Cookies), "msg")
+	afterForce, err := env.store.Get(ctx, res.ID)
+	if err != nil || afterForce.State != model.StateAvailable {
+		t.Fatalf("after admin2 force-release got %+v (err=%v), want available", afterForce, err)
+	}
+}
