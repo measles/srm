@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Resource Manager site icon">
+  <rect width="64" height="64" fill="#ffffff"/>
+  <g fill="#4b5563">
+    <rect x="28" y="8" width="8" height="48" rx="2"/>
+    <rect x="28" y="8" width="8" height="48" rx="2" transform="rotate(45 32 32)"/>
+    <rect x="28" y="8" width="8" height="48" rx="2" transform="rotate(90 32 32)"/>
+    <rect x="28" y="8" width="8" height="48" rx="2" transform="rotate(135 32 32)"/>
+    <circle cx="32" cy="32" r="17"/>
+  </g>
+  <circle cx="32" cy="32" r="7.5" fill="#ffffff"/>
+  <g transform="rotate(-45 32 32)">
+    <path d="M 12 28.5 L 38.17 28.5 A 9.5 9.5 0 0 1 55.83 28.5 L 47.5 28.5 L 45.5 32 L 47.5 35.5 L 55.83 35.5 A 9.5 9.5 0 0 1 38.17 35.5 L 12 35.5 A 3.5 3.5 0 0 1 12 28.5 Z" fill="#ffffff" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M 12 28.5 L 38.17 28.5 A 9.5 9.5 0 0 1 55.83 28.5 L 47.5 28.5 L 45.5 32 L 47.5 35.5 L 55.83 35.5 A 9.5 9.5 0 0 1 38.17 35.5 L 12 35.5 A 3.5 3.5 0 0 1 12 28.5 Z" fill="#111827"/>
+    <circle cx="14.5" cy="32" r="1.7" fill="#ffffff"/>
+  </g>
+</svg>

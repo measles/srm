@@ -32,6 +32,8 @@ func NewRouter(s *store.SQLiteStore, tm *auth.TokenManager) *gin.Engine {
 
 	// Public endpoints.
 	r.GET("/health", h.health)
+	r.GET("/favicon.svg", h.serveFavicon)
+	r.GET("/static/icons/:name", h.serveStaticIcon)
 	r.GET("/login", h.webLoginPage)
 	r.POST("/login", h.webLoginSubmit)
 	r.POST("/api/v1/auth/login", h.apiLogin)

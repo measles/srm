@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Laptop device icon">
+  <rect width="64" height="64" fill="#ffffff"/>
+  <rect x="13" y="14" width="38" height="26" rx="2.5" fill="none" stroke="#111827" stroke-width="3.5"/>
+  <path d="M 8 43 L 56 43 L 59 48 C 59.5 49 58.8 50 57.6 50 L 6.4 50 C 5.2 50 4.5 49 5 48 Z" fill="#111827"/>
+  <rect x="26" y="45" width="12" height="2" rx="1" fill="#ffffff"/>
+</svg>
