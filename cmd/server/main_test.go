@@ -251,7 +251,15 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("restarted GET /login status = %d, want 200", code)
 	}
 	loginHTML := string(body)
-	for _, want := range []string{`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`, `src="/static/icons/site.svg"`} {
+	for _, want := range []string{
+		`<link rel="icon" type="image/svg+xml" href="/favicon.svg">`,
+		`src="/static/icons/site.svg"`,
+		`<footer class="site-footer">`,
+		`&copy; 2026`,
+		`href="https://github.com/measles/srm"`,
+		`rel="noopener noreferrer"`,
+		`>Simple Resource Manager</a>`,
+	} {
 		if !strings.Contains(loginHTML, want) {
 			t.Errorf("restarted GET /login missing %q", want)
 		}
@@ -319,6 +327,11 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		`src="/static/icons/admin.svg"`,
 		`src="/static/icons/device-laptop.svg"`,
 		`<input type="radio" name="icon" value="laptop" checked>`,
+		`<footer class="site-footer">`,
+		`&copy; 2026`,
+		`href="https://github.com/measles/srm"`,
+		`rel="noopener noreferrer"`,
+		`>Simple Resource Manager</a>`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("restarted admin HTML dashboard missing %q", want)
@@ -349,6 +362,11 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 		`src="/static/icons/site.svg"`,
 		`src="/static/icons/user.svg"`,
 		`src="/static/icons/device-laptop.svg"`,
+		`<footer class="site-footer">`,
+		`&copy; 2026`,
+		`href="https://github.com/measles/srm"`,
+		`rel="noopener noreferrer"`,
+		`>Simple Resource Manager</a>`,
 	} {
 		if !strings.Contains(userHTML, want) {
 			t.Errorf("restarted user HTML dashboard missing %q", want)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -164,9 +165,8 @@ func TestWebLoginLogoutAndSlidingRenewal(t *testing.T) {
 	if !strings.Contains(loginHTML, "<style>") || !strings.Contains(loginHTML, `action="/login"`) {
 		t.Errorf("GET /login missing embedded style or form action")
 	}
-	if strings.Contains(loginHTML, "http://") || strings.Contains(loginHTML, "https://") {
-		t.Errorf("GET /login must not reference external CDN URLs (NFR-4)")
-	}
+	assertNoExternalAssets(t, loginHTML)
+	assertCopyrightFooter(t, loginHTML)
 
 	// 2. GET /login escapes XSS payloads in ?msg= and ?err=.
 	xssPath := "/login?msg=" + url.QueryEscape(`<script>alert("m")</script>`) + "&err=" + url.QueryEscape(`<img src=x onerror=alert("e")>`)
@@ -337,9 +337,8 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 	if !strings.Contains(adminHTML, "<style>") {
 		t.Error("expected embedded <style> block in rendered HTML")
 	}
-	if strings.Contains(adminHTML, "http://") || strings.Contains(adminHTML, "https://") {
-		t.Error("rendered HTML must not reference external CDN URLs (NFR-4)")
-	}
+	assertNoExternalAssets(t, adminHTML)
+	assertCopyrightFooter(t, adminHTML)
 	if strings.Contains(adminHTML, "JSON API") || strings.Contains(adminHTML, `href="/api/v1/resources"`) {
 		t.Error("dashboard must not contain obsolete JSON API link")
 	}
@@ -372,6 +371,8 @@ func TestWebDashboardRenderingAndRoleVisibility(t *testing.T) {
 		t.Fatalf("user GET / status = %d, want 200", userRec.Code)
 	}
 	userHTML := userRec.Body.String()
+	assertNoExternalAssets(t, userHTML)
+	assertCopyrightFooter(t, userHTML)
 
 	for _, want := range []string{
 		"Signed in as <strong>user</strong>",
@@ -805,9 +806,7 @@ func TestWebLoginPageIcons(t *testing.T) {
 	}
 	html := rec.Body.String()
 
-	if strings.Contains(html, "http://") || strings.Contains(html, "https://") {
-		t.Error("GET /login must not contain external http:// or https:// URLs (NFR-4)")
-	}
+	assertNoExternalAssets(t, html)
 	if strings.Contains(html, "ZgotmplZ") {
 		t.Error("GET /login rendered template escaping error ZgotmplZ")
 	}
@@ -875,9 +874,7 @@ func TestWebDashboardIconsAdminAndUserViews(t *testing.T) {
 		}
 		html := rec.Body.String()
 
-		if strings.Contains(html, "http://") || strings.Contains(html, "https://") {
-			t.Error("admin GET / must not contain external http:// or https:// URLs (NFR-4)")
-		}
+		assertNoExternalAssets(t, html)
 		if strings.Contains(html, "ZgotmplZ") {
 			t.Error("admin GET / rendered template escaping error ZgotmplZ")
 		}
@@ -938,9 +935,7 @@ func TestWebDashboardIconsAdminAndUserViews(t *testing.T) {
 		}
 		html := rec.Body.String()
 
-		if strings.Contains(html, "http://") || strings.Contains(html, "https://") {
-			t.Error("user GET / must not contain external http:// or https:// URLs (NFR-4)")
-		}
+		assertNoExternalAssets(t, html)
 		if strings.Contains(html, "ZgotmplZ") {
 			t.Error("user GET / rendered template escaping error ZgotmplZ")
 		}
@@ -1058,4 +1053,234 @@ func TestWebPRGDeviceIconRenderRoundTrip(t *testing.T) {
 	}
 	assertRowStartsWithDeviceIcon(t, rows[0], "Roundtrip Chip Preserved", model.IconChip)
 	assertIconPickerOptions(t, extractHTMLBlock(t, rows[0], editMarker, `</form>`), model.IconChip)
+}
+
+const expectedFooterRepoURL = "https://github.com/measles/srm"
+
+var (
+	reHTTPURL          = regexp.MustCompile(`(?i)http://`)
+	reHTTPSURL         = regexp.MustCompile(`(?i)https://[^\s"'<>()]+`)
+	reExternalAssetTag = regexp.MustCompile(`(?is)<(link|script|img)\b[^>]*\b(?:href|src)\s*=\s*["']?\s*(?:https?:|//)`)
+	reExternalCSSURL   = regexp.MustCompile(`(?i)url\(\s*["']?\s*(?:https?:|//)`)
+	reCSSImport        = regexp.MustCompile(`(?i)@import\b`)
+)
+
+// checkNoExternalAssets enforces NFR-4: no http:// URLs, no external <link>,
+// <script>, <img>, or CSS url(...) / @import assets, and no https:// URL other
+// than the single intentional copyright footer hyperlink to the repository.
+func checkNoExternalAssets(html string) error {
+	if reHTTPURL.MatchString(html) {
+		return fmt.Errorf("HTML must not contain http:// URLs (NFR-4)")
+	}
+	if match := reExternalAssetTag.FindString(html); match != "" {
+		return fmt.Errorf("HTML must not reference external <link>, <script>, or <img> assets (NFR-4): %q", match)
+	}
+	if match := reExternalCSSURL.FindString(html); match != "" {
+		return fmt.Errorf("HTML must not reference external CSS url(...) assets (NFR-4): %q", match)
+	}
+	if reCSSImport.MatchString(html) {
+		return fmt.Errorf("HTML must not use CSS @import (NFR-4)")
+	}
+
+	httpsMatches := reHTTPSURL.FindAllString(html, -1)
+	for _, u := range httpsMatches {
+		if u != expectedFooterRepoURL {
+			return fmt.Errorf("HTML contains unauthorized https:// URL %q (NFR-4)", u)
+		}
+	}
+	if len(httpsMatches) > 1 {
+		return fmt.Errorf("HTML contains %d https:// URLs, want at most 1 intentional footer repo link (NFR-4)", len(httpsMatches))
+	}
+	if len(httpsMatches) == 1 {
+		startIdx := strings.Index(html, `<footer class="site-footer">`)
+		if startIdx < 0 {
+			return fmt.Errorf("https:// URL %q appears outside <footer class=\"site-footer\"> (NFR-4)", expectedFooterRepoURL)
+		}
+		rest := html[startIdx:]
+		endOffset := strings.Index(rest, `</footer>`)
+		if endOffset < 0 {
+			return fmt.Errorf("unclosed <footer class=\"site-footer\"> around %q (NFR-4)", expectedFooterRepoURL)
+		}
+		footerEnd := startIdx + endOffset + len(`</footer>`)
+		footerHTML := html[startIdx:footerEnd]
+		if !strings.Contains(footerHTML, `href="`+expectedFooterRepoURL+`"`) {
+			return fmt.Errorf("https:// URL %q must appear as footer hyperlink href (NFR-4)", expectedFooterRepoURL)
+		}
+		outsideFooter := html[:startIdx] + html[footerEnd:]
+		if reHTTPSURL.MatchString(outsideFooter) {
+			return fmt.Errorf("https:// URL appears outside <footer class=\"site-footer\"> (NFR-4)")
+		}
+	}
+	return nil
+}
+
+func assertNoExternalAssets(t *testing.T, html string) {
+	t.Helper()
+	if err := checkNoExternalAssets(html); err != nil {
+		t.Error(err)
+	}
+}
+
+func assertCopyrightFooter(t *testing.T, html string) {
+	t.Helper()
+	if count := strings.Count(html, `<footer class="site-footer">`); count != 1 {
+		t.Fatalf("expected exactly 1 <footer class=\"site-footer\">, got %d", count)
+	}
+	footer := extractHTMLBlock(t, html, `<footer class="site-footer">`, `</footer>`)
+	for _, want := range []string{
+		`&copy; 2026`,
+		`href="` + expectedFooterRepoURL + `"`,
+		`target="_blank"`,
+		`rel="noopener noreferrer"`,
+		`>Simple Resource Manager</a>`,
+	} {
+		if !strings.Contains(footer, want) {
+			t.Errorf("site footer missing expected snippet %q (footer=%q)", want, footer)
+		}
+	}
+	copyIdx := strings.Index(footer, `&copy; 2026`)
+	linkIdx := strings.Index(footer, `<a `)
+	textIdx := strings.Index(footer, `>Simple Resource Manager</a>`)
+	if copyIdx >= 0 && linkIdx >= 0 && copyIdx >= linkIdx {
+		t.Errorf("expected &copy; 2026 before repository link in footer (footer=%q)", footer)
+	}
+	if linkIdx >= 0 && textIdx >= 0 && linkIdx >= textIdx {
+		t.Errorf("expected <a ...> before >Simple Resource Manager</a> in footer (footer=%q)", footer)
+	}
+}
+
+func TestWebCopyrightFooterAndNoExternalAssets(t *testing.T) {
+	env := newTestEnv(t)
+
+	t.Run("login page", func(t *testing.T) {
+		for _, path := range []string{"/login", "/login?msg=Signed+out", "/login?err=invalid+credentials"} {
+			rec := env.doWeb(http.MethodGet, path, nil, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", path, rec.Code)
+			}
+			html := rec.Body.String()
+			assertCopyrightFooter(t, html)
+			assertNoExternalAssets(t, html)
+		}
+	})
+
+	adminCookies := env.loginWeb(t, apiAdminUser, apiAdminPass)
+	userCookies := env.loginWeb(t, apiUserUser, apiUserPass)
+
+	t.Run("dashboard empty state admin and user", func(t *testing.T) {
+		for role, cookies := range map[string][]*http.Cookie{"admin": adminCookies, "user": userCookies} {
+			rec := env.doWeb(http.MethodGet, "/", nil, cookies)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s GET / (empty) status = %d, want 200", role, rec.Code)
+			}
+			html := rec.Body.String()
+			assertCopyrightFooter(t, html)
+			assertNoExternalAssets(t, html)
+		}
+	})
+
+	if _, err := env.store.Create(context.Background(), "Footer Check Box", "Verify footer with rows", model.IconLaptop); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	t.Run("dashboard populated state admin and user", func(t *testing.T) {
+		for role, cookies := range map[string][]*http.Cookie{"admin": adminCookies, "user": userCookies} {
+			rec := env.doWeb(http.MethodGet, "/", nil, cookies)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s GET / (populated) status = %d, want 200", role, rec.Code)
+			}
+			html := rec.Body.String()
+			assertCopyrightFooter(t, html)
+			assertNoExternalAssets(t, html)
+		}
+	})
+
+	t.Run("NFR-4 helper strictly rejects unauthorized external URLs and assets", func(t *testing.T) {
+		validHTML := `<!DOCTYPE html><html><head><link rel="icon" href="/favicon.svg"><style>.a{background:url("/static/icons/site.svg")}</style></head><body><img src="/static/icons/site.svg"><footer class="site-footer">&copy; 2026 <a href="https://github.com/measles/srm" target="_blank" rel="noopener noreferrer">Simple Resource Manager</a></footer></body></html>`
+		if err := checkNoExternalAssets(validHTML); err != nil {
+			t.Fatalf("expected valid self-contained HTML with footer repo link to pass, got: %v", err)
+		}
+
+		rejectedCases := []struct {
+			name string
+			html string
+		}{
+			{
+				name: "plain http link",
+				html: `<a href="http://example.com">x</a>`,
+			},
+			{
+				name: "http repo link",
+				html: `<footer class="site-footer"><a href="http://github.com/measles/srm">SRM</a></footer>`,
+			},
+			{
+				name: "external https stylesheet link",
+				html: `<link rel="stylesheet" href="https://cdn.example.com/app.css">`,
+			},
+			{
+				name: "protocol-relative stylesheet link",
+				html: `<link rel="stylesheet" href="//cdn.example.com/app.css">`,
+			},
+			{
+				name: "external https script",
+				html: `<script src="https://cdn.example.com/app.js"></script>`,
+			},
+			{
+				name: "protocol-relative script",
+				html: `<script src="//cdn.example.com/app.js"></script>`,
+			},
+			{
+				name: "external https img",
+				html: `<img src="https://cdn.example.com/logo.png">`,
+			},
+			{
+				name: "protocol-relative img",
+				html: `<img src="//cdn.example.com/logo.png">`,
+			},
+			{
+				name: "external CSS url https",
+				html: `<style>body{background:url("https://cdn.example.com/bg.png")}</style>`,
+			},
+			{
+				name: "external CSS url protocol-relative",
+				html: `<style>body{background:url(//cdn.example.com/bg.png)}</style>`,
+			},
+			{
+				name: "CSS @import",
+				html: `<style>@import url("/local.css");</style>`,
+			},
+			{
+				name: "unauthorized https anchor",
+				html: `<a href="https://example.com">Other</a>`,
+			},
+			{
+				name: "unauthorized subpath on repo URL",
+				html: `<footer class="site-footer"><a href="https://github.com/measles/srm/issues">Issues</a></footer>`,
+			},
+			{
+				name: "repo URL placed outside footer",
+				html: `<header><a href="https://github.com/measles/srm">SRM</a></header>`,
+			},
+			{
+				name: "duplicate repo URL",
+				html: `<footer class="site-footer"><a href="https://github.com/measles/srm">SRM</a> <a href="https://github.com/measles/srm">SRM2</a></footer>`,
+			},
+			{
+				name: "repo URL misused inside link tag",
+				html: `<link rel="stylesheet" href="https://github.com/measles/srm">`,
+			},
+			{
+				name: "repo URL misused inside img tag",
+				html: `<img src="https://github.com/measles/srm">`,
+			},
+		}
+
+		for _, tc := range rejectedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := checkNoExternalAssets(tc.html); err == nil {
+					t.Errorf("checkNoExternalAssets(%s) returned nil, want rejection", tc.name)
+				}
+			})
+		}
+	})
 }
