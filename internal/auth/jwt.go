@@ -79,10 +79,14 @@ func WithClock(fn func() time.Time) TokenManagerOption {
 	}
 }
 
+type account struct {
+	creds config.Credentials
+	role  Role
+}
+
 // TokenManager authenticates configured accounts and issues/verifies stateless HS256 JWTs.
 type TokenManager struct {
-	admin      config.Credentials
-	user       config.Credentials
+	accounts   []account
 	accessKey  []byte
 	refreshKey []byte
 	accessTTL  time.Duration
@@ -93,49 +97,41 @@ type TokenManager struct {
 // NewTokenManager validates cfg and constructs a stateless HS256 TokenManager
 // with domain-separated access and refresh signing keys.
 func NewTokenManager(cfg config.AuthConfig, opts ...TokenManagerOption) (*TokenManager, error) {
-	if strings.TrimSpace(cfg.JWTSecret) == "" {
-		return nil, errors.New("auth.jwt_secret must not be empty")
-	}
-	if len(cfg.JWTSecret) < config.MinJWTSecretLen {
-		return nil, fmt.Errorf("auth.jwt_secret must be at least %d characters", config.MinJWTSecretLen)
-	}
-	if strings.TrimSpace(cfg.Admin.Username) == "" || strings.TrimSpace(cfg.Admin.Password) == "" {
-		return nil, errors.New("admin credentials must not be empty")
-	}
-	if strings.TrimSpace(cfg.User.Username) == "" || strings.TrimSpace(cfg.User.Password) == "" {
-		return nil, errors.New("user credentials must not be empty")
-	}
-	if strings.TrimSpace(cfg.Admin.Username) == strings.TrimSpace(cfg.User.Username) {
-		return nil, errors.New("admin and user usernames must be distinct")
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 
 	accessTTL, err := cfg.AccessTokenTTL()
 	if err != nil {
 		return nil, err
 	}
-	if accessTTL < time.Second {
-		return nil, errors.New("auth.access_ttl must be at least 1s")
-	}
 	refreshTTL, err := cfg.RefreshTokenTTL()
 	if err != nil {
 		return nil, err
 	}
-	if refreshTTL < time.Second {
-		return nil, errors.New("auth.refresh_ttl must be at least 1s")
+
+	accounts := make([]account, 0, len(cfg.Admins)+len(cfg.Users))
+	for _, a := range cfg.Admins {
+		accounts = append(accounts, account{
+			creds: config.Credentials{
+				Username: strings.TrimSpace(a.Username),
+				Password: a.Password,
+			},
+			role: RoleAdmin,
+		})
 	}
-	if refreshTTL < accessTTL {
-		return nil, errors.New("auth.refresh_ttl must be greater than or equal to auth.access_ttl")
+	for _, u := range cfg.Users {
+		accounts = append(accounts, account{
+			creds: config.Credentials{
+				Username: strings.TrimSpace(u.Username),
+				Password: u.Password,
+			},
+			role: RoleUser,
+		})
 	}
 
 	tm := &TokenManager{
-		admin: config.Credentials{
-			Username: strings.TrimSpace(cfg.Admin.Username),
-			Password: cfg.Admin.Password,
-		},
-		user: config.Credentials{
-			Username: strings.TrimSpace(cfg.User.Username),
-			Password: cfg.User.Password,
-		},
+		accounts:   accounts,
 		accessKey:  deriveSubkey(cfg.JWTSecret, accessKeyLabel),
 		refreshKey: deriveSubkey(cfg.JWTSecret, refreshKeyLabel),
 		accessTTL:  accessTTL,
@@ -165,18 +161,18 @@ func (tm *TokenManager) RefreshTTL() time.Duration {
 	return tm.refreshTTL
 }
 
-// Authenticate verifies username and password against both configured accounts
+// Authenticate verifies username and password against all configured accounts
 // using constant-time comparisons without short-circuiting.
 func (tm *TokenManager) Authenticate(username, password string) (Principal, bool) {
-	adminMatch := matchCredentials(username, password, tm.admin)
-	userMatch := matchCredentials(username, password, tm.user)
-	if adminMatch {
-		return Principal{Username: tm.admin.Username, Role: RoleAdmin}, true
+	var matched Principal
+	var ok bool
+	for _, acc := range tm.accounts {
+		if matchCredentials(username, password, acc.creds) {
+			matched = Principal{Username: acc.creds.Username, Role: acc.role}
+			ok = true
+		}
 	}
-	if userMatch {
-		return Principal{Username: tm.user.Username, Role: RoleUser}, true
-	}
-	return Principal{}, false
+	return matched, ok
 }
 
 // IssueTokenPair mints a fresh access JWT and refresh JWT for a configured principal.
@@ -321,9 +317,13 @@ func matchCredentials(user, pass string, expected config.Credentials) bool {
 }
 
 func (tm *TokenManager) isKnownPrincipal(p Principal) bool {
-	adminOK := subtle.ConstantTimeCompare([]byte(p.Username), []byte(tm.admin.Username)) == 1 && p.Role == RoleAdmin
-	userOK := subtle.ConstantTimeCompare([]byte(p.Username), []byte(tm.user.Username)) == 1 && p.Role == RoleUser
-	return adminOK || userOK
+	var ok bool
+	for _, acc := range tm.accounts {
+		if subtle.ConstantTimeCompare([]byte(p.Username), []byte(acc.creds.Username)) == 1 && p.Role == acc.role {
+			ok = true
+		}
+	}
+	return ok
 }
 
 func deriveSubkey(secret, label string) []byte {

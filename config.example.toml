@@ -6,10 +6,20 @@ jwt_secret = "change-me-use-a-long-random-secret-at-least-32-chars"
 access_ttl = "15m"
 refresh_ttl = "2h"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "change-me-admin"
 
-[auth.user]
+# Additional admins can be added by repeating [[auth.admins]]:
+# [[auth.admins]]
+# username = "admin2"
+# password = "change-me-admin2"
+
+[[auth.users]]
 username = "user"
 password = "change-me-user"
+
+# Additional users can be added by repeating [[auth.users]]:
+# [[auth.users]]
+# username = "user2"
+# password = "change-me-user2"

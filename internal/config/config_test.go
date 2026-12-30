@@ -74,17 +74,11 @@ func TestLoadExampleConfig(t *testing.T) {
 	if refreshTTL != 2*time.Hour {
 		t.Errorf("RefreshTokenTTL() = %v, want %v", refreshTTL, 2*time.Hour)
 	}
-	if cfg.Auth.Admin.Username != "admin" {
-		t.Errorf("Auth.Admin.Username = %q, want %q", cfg.Auth.Admin.Username, "admin")
+	if len(cfg.Auth.Admins) != 1 || cfg.Auth.Admins[0].Username != "admin" || cfg.Auth.Admins[0].Password != "change-me-admin" {
+		t.Errorf("Auth.Admins = %+v, want [{Username:admin Password:change-me-admin}]", cfg.Auth.Admins)
 	}
-	if cfg.Auth.Admin.Password != "change-me-admin" {
-		t.Errorf("Auth.Admin.Password = %q, want %q", cfg.Auth.Admin.Password, "change-me-admin")
-	}
-	if cfg.Auth.User.Username != "user" {
-		t.Errorf("Auth.User.Username = %q, want %q", cfg.Auth.User.Username, "user")
-	}
-	if cfg.Auth.User.Password != "change-me-user" {
-		t.Errorf("Auth.User.Password = %q, want %q", cfg.Auth.User.Password, "change-me-user")
+	if len(cfg.Auth.Users) != 1 || cfg.Auth.Users[0].Username != "user" || cfg.Auth.Users[0].Password != "change-me-user" {
+		t.Errorf("Auth.Users = %+v, want [{Username:user Password:change-me-user}]", cfg.Auth.Users)
 	}
 }
 
@@ -99,13 +93,21 @@ jwt_secret = "` + paddedSecret + `"
 access_ttl = "  10m  "
 refresh_ttl = "  1h30m  "
 
-[auth.admin]
+[[auth.admins]]
 username = "  ops-admin  "
 password = "  admin pass with spaces  "
 
-[auth.user]
+[[auth.admins]]
+username = "  sec-admin  "
+password = " sec-pass "
+
+[[auth.users]]
 username = "  qa-user  "
 password = " user-pass "
+
+[[auth.users]]
+username = "\tdev-user\t"
+password = "  dev pass  "
 `
 	path := writeTempConfig(t, content)
 
@@ -126,21 +128,51 @@ password = " user-pass "
 	if cfg.Auth.RefreshTTL != "1h30m" {
 		t.Errorf("Auth.RefreshTTL = %q, want %q", cfg.Auth.RefreshTTL, "1h30m")
 	}
-	if cfg.Auth.Admin.Username != "ops-admin" {
-		t.Errorf("Auth.Admin.Username = %q, want %q", cfg.Auth.Admin.Username, "ops-admin")
+	if len(cfg.Auth.Admins) != 2 {
+		t.Fatalf("len(Auth.Admins) = %d, want 2", len(cfg.Auth.Admins))
 	}
-	if cfg.Auth.User.Username != "qa-user" {
-		t.Errorf("Auth.User.Username = %q, want %q", cfg.Auth.User.Username, "qa-user")
+	if cfg.Auth.Admins[0].Username != "ops-admin" || cfg.Auth.Admins[1].Username != "sec-admin" {
+		t.Errorf("Auth.Admins usernames = [%q, %q], want [ops-admin, sec-admin]", cfg.Auth.Admins[0].Username, cfg.Auth.Admins[1].Username)
+	}
+	if len(cfg.Auth.Users) != 2 {
+		t.Fatalf("len(Auth.Users) = %d, want 2", len(cfg.Auth.Users))
+	}
+	if cfg.Auth.Users[0].Username != "qa-user" || cfg.Auth.Users[1].Username != "dev-user" {
+		t.Errorf("Auth.Users usernames = [%q, %q], want [qa-user, dev-user]", cfg.Auth.Users[0].Username, cfg.Auth.Users[1].Username)
 	}
 	// Secrets and passwords containing non-whitespace characters must not be silently mutated.
 	if cfg.Auth.JWTSecret != paddedSecret {
 		t.Errorf("Auth.JWTSecret was unexpectedly modified: got %q", cfg.Auth.JWTSecret)
 	}
-	if cfg.Auth.Admin.Password != "  admin pass with spaces  " {
-		t.Errorf("Auth.Admin.Password was unexpectedly modified: got %q", cfg.Auth.Admin.Password)
+	if cfg.Auth.Admins[0].Password != "  admin pass with spaces  " || cfg.Auth.Admins[1].Password != " sec-pass " {
+		t.Errorf("Auth.Admins passwords were unexpectedly modified: got %+v", cfg.Auth.Admins)
 	}
-	if cfg.Auth.User.Password != " user-pass " {
-		t.Errorf("Auth.User.Password was unexpectedly modified: got %q", cfg.Auth.User.Password)
+	if cfg.Auth.Users[0].Password != " user-pass " || cfg.Auth.Users[1].Password != "  dev pass  " {
+		t.Errorf("Auth.Users passwords were unexpectedly modified: got %+v", cfg.Auth.Users)
+	}
+}
+
+func TestLoadAdminOnlyConfigValid(t *testing.T) {
+	content := `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+
+[[auth.admins]]
+username = "solo-admin"
+password = "solo-admin-password"
+`
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load(admin-only) unexpected error: %v", err)
+	}
+	if len(cfg.Auth.Admins) != 1 || cfg.Auth.Admins[0].Username != "solo-admin" {
+		t.Errorf("Auth.Admins = %+v, want solo-admin", cfg.Auth.Admins)
+	}
+	if len(cfg.Auth.Users) != 0 {
+		t.Errorf("len(Auth.Users) = %d, want 0", len(cfg.Auth.Users))
 	}
 }
 
@@ -153,11 +185,11 @@ db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "admin-password"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "user-password"
 `
@@ -190,11 +222,11 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 refresh_ttl = "1h"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "admin-password"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "user-password"
 `
@@ -222,11 +254,11 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "5m"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "admin-password"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "user-password"
 `
@@ -277,6 +309,14 @@ func TestLoadValidCustomTTLsAndBoundaries(t *testing.T) {
 			wantRefreshTTL: 30 * time.Minute,
 		},
 		{
+			name:           "equal access and refresh TTL at 1s minimum boundary",
+			jwtSecret:      testValidJWTSecret,
+			accessTTL:      "1s",
+			refreshTTL:     "1s",
+			wantAccessTTL:  time.Second,
+			wantRefreshTTL: time.Second,
+		},
+		{
 			name:           "equal access and refresh TTL at 15m boundary",
 			jwtSecret:      testValidJWTSecret,
 			accessTTL:      "15m",
@@ -321,11 +361,11 @@ jwt_secret = "` + tc.jwtSecret + `"
 access_ttl = "` + tc.accessTTL + `"
 refresh_ttl = "` + tc.refreshTTL + `"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "admin-password"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "user-password"
 `
@@ -373,7 +413,7 @@ func TestLoadFileAndParseErrors(t *testing.T) {
 
 	t.Run("malformed TOML syntax", func(t *testing.T) {
 		path := writeTempConfig(t, `listen_addr = ":8080"
-[auth.admin
+[[auth.admins
 username = "admin"
 `)
 		if _, err := Load(path); err == nil {
@@ -390,11 +430,11 @@ listen_address = ":9090"
 [auth]
 jwt_secret = "`+testValidJWTSecret+`"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "secret-admin-value"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "secret-user-value"
 `)
@@ -412,7 +452,69 @@ password = "secret-user-value"
 		}
 	})
 
-	t.Run("unknown nested key rejected without leaking secrets", func(t *testing.T) {
+	t.Run("unknown field inside auth.admins rejected without leaking secrets", func(t *testing.T) {
+		path := writeTempConfig(t, `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+
+[auth]
+jwt_secret = "`+testValidJWTSecret+`"
+
+[[auth.admins]]
+username = "admin"
+password = "secret-admin-value"
+role = "superuser"
+
+[[auth.users]]
+username = "user"
+password = "secret-user-value"
+`)
+		_, err := Load(path)
+		if err == nil {
+			t.Fatal("expected error for unknown nested key in auth.admins, got nil")
+		}
+		if !strings.Contains(err.Error(), "auth.admins.role") {
+			t.Errorf("error %q should mention unknown key 'auth.admins.role'", err.Error())
+		}
+		if strings.Contains(err.Error(), "secret-admin-value") ||
+			strings.Contains(err.Error(), "secret-user-value") ||
+			strings.Contains(err.Error(), testValidJWTSecret) {
+			t.Errorf("error leaked sensitive credential or jwt_secret: %q", err.Error())
+		}
+	})
+
+	t.Run("unknown field inside auth.users rejected without leaking secrets", func(t *testing.T) {
+		path := writeTempConfig(t, `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+
+[auth]
+jwt_secret = "`+testValidJWTSecret+`"
+
+[[auth.admins]]
+username = "admin"
+password = "secret-admin-value"
+
+[[auth.users]]
+username = "user"
+password = "secret-user-value"
+extra = "nope"
+`)
+		_, err := Load(path)
+		if err == nil {
+			t.Fatal("expected error for unknown nested key in auth.users, got nil")
+		}
+		if !strings.Contains(err.Error(), "auth.users.extra") {
+			t.Errorf("error %q should mention unknown key 'auth.users.extra'", err.Error())
+		}
+		if strings.Contains(err.Error(), "secret-admin-value") ||
+			strings.Contains(err.Error(), "secret-user-value") ||
+			strings.Contains(err.Error(), testValidJWTSecret) {
+			t.Errorf("error leaked sensitive credential or jwt_secret: %q", err.Error())
+		}
+	})
+
+	t.Run("legacy auth.admin and auth.user rejected as unknown keys without leaking secrets", func(t *testing.T) {
 		path := writeTempConfig(t, `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
@@ -422,22 +524,21 @@ jwt_secret = "`+testValidJWTSecret+`"
 
 [auth.admin]
 username = "admin"
-password = "secret-admin-value"
-role = "superuser"
+password = "secret-legacy-admin-pw"
 
 [auth.user]
 username = "user"
-password = "secret-user-value"
+password = "secret-legacy-user-pw"
 `)
 		_, err := Load(path)
 		if err == nil {
-			t.Fatal("expected error for unknown nested key, got nil")
+			t.Fatal("expected error for legacy [auth.admin]/[auth.user], got nil")
 		}
-		if !strings.Contains(err.Error(), "auth.admin.role") {
-			t.Errorf("error %q should mention unknown key 'auth.admin.role'", err.Error())
+		if !strings.Contains(err.Error(), "auth.admin") || !strings.Contains(err.Error(), "auth.user") {
+			t.Errorf("error %q should mention unknown legacy keys auth.admin and auth.user", err.Error())
 		}
-		if strings.Contains(err.Error(), "secret-admin-value") ||
-			strings.Contains(err.Error(), "secret-user-value") ||
+		if strings.Contains(err.Error(), "secret-legacy-admin-pw") ||
+			strings.Contains(err.Error(), "secret-legacy-user-pw") ||
 			strings.Contains(err.Error(), testValidJWTSecret) {
 			t.Errorf("error leaked sensitive credential or jwt_secret: %q", err.Error())
 		}
@@ -452,11 +553,11 @@ db_path = "./data/resources.db"
 jwt_secret = "`+testValidJWTSecret+`"
 issuer = "custom"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "secret-admin-value"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "secret-user-value"
 `)
@@ -482,11 +583,11 @@ db_path = "./data/resources.db"
 [auth]
 jwt_secret = "`+testValidJWTSecret+`"
 
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "secret-admin-value"
 
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "secret-user-value"
 
@@ -509,9 +610,11 @@ password = "guest-password"
 
 func TestLoadValidationFailuresAndNoSecretLeak(t *testing.T) {
 	const (
-		adminSecret = "SUP3R-S3CR3T-ADMIN-PW"
-		userSecret  = "SUP3R-S3CR3T-USER-PW"
-		shortSecret = "SHORT-JWT-SECRET-31-BYTES-12345" // 31 bytes (< 32)
+		adminSecret  = "SUP3R-S3CR3T-ADMIN-PW"
+		admin2Secret = "SUP3R-S3CR3T-ADMIN2-PW"
+		userSecret   = "SUP3R-S3CR3T-USER-PW"
+		user2Secret  = "SUP3R-S3CR3T-USER2-PW"
+		shortSecret  = "SHORT-JWT-SECRET-31-BYTES-12345" // 31 bytes (< 32)
 	)
 	if len(shortSecret) != 31 {
 		t.Fatalf("test setup error: len(shortSecret) = %d, want 31", len(shortSecret))
@@ -529,10 +632,10 @@ func TestLoadValidationFailuresAndNoSecretLeak(t *testing.T) {
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -545,10 +648,10 @@ listen_addr = "   "
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -560,10 +663,10 @@ password = "` + userSecret + `"
 listen_addr = ":8080"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -576,10 +679,10 @@ listen_addr = ":8080"
 db_path = "\t  "
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -590,10 +693,10 @@ password = "` + userSecret + `"
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -606,10 +709,10 @@ listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = ""
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -622,10 +725,10 @@ listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "   \t\n   "
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -638,10 +741,10 @@ listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + strings.Repeat(" ", 40) + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
@@ -654,15 +757,30 @@ listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + shortSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
 			wantContains: "at least 32",
 			noLeak:       []string{shortSecret},
+		},
+		{
+			name: "access_ttl below 1s (500ms)",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+access_ttl = "500ms"
+refresh_ttl = "2h"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+`,
+			wantContains: "auth.access_ttl",
 		},
 		{
 			name: "access_ttl exceeds 15m by 1s",
@@ -673,12 +791,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "15m1s"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -691,12 +806,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "16m"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -709,14 +821,26 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "1d"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
+		},
+		{
+			name: "refresh_ttl below 1s (500ms)",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+access_ttl = "1s"
+refresh_ttl = "500ms"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+`,
+			wantContains: "auth.refresh_ttl",
 		},
 		{
 			name: "refresh_ttl exceeds 2h by 1s",
@@ -727,12 +851,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "15m"
 refresh_ttl = "2h1s"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -745,12 +866,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "15m"
 refresh_ttl = "3h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -763,12 +881,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "15m"
 refresh_ttl = "1d"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -781,12 +896,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "0s"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -799,12 +911,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "-5m"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -817,12 +926,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "+5m"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -835,12 +941,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "fifteen-minutes"
 refresh_ttl = "2h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.access_ttl",
 		},
@@ -853,12 +956,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "5m"
 refresh_ttl = "0m"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -871,12 +971,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "5m"
 refresh_ttl = "-1h"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -889,12 +986,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "5m"
 refresh_ttl = "two-hours"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -907,12 +1001,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "10m"
 refresh_ttl = "5m"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -925,12 +1016,9 @@ db_path = "./data/resources.db"
 jwt_secret = "` + testValidJWTSecret + `"
 access_ttl = "15m"
 refresh_ttl = "14m59s"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
@@ -942,168 +1030,229 @@ db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
 refresh_ttl = "10m"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
 			wantContains: "auth.refresh_ttl",
 		},
 		{
-			name: "missing admin username",
+			name: "zero admins rejected",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
-password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
 `,
-			wantContains: "auth.admin.username",
+			wantContains: "auth.admins",
 		},
 		{
-			name: "whitespace admin username",
+			name: "missing admin[0] username",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
+password = "` + adminSecret + `"
+`,
+			wantContains: "auth.admins[0].username",
+		},
+		{
+			name: "whitespace admin[0] username",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
 username = "   "
 password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
 `,
-			wantContains: "auth.admin.username",
+			wantContains: "auth.admins[0].username",
 		},
 		{
-			name: "missing admin password",
+			name: "missing admin[1] username",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
-[auth.user]
-username = "user"
-password = "` + userSecret + `"
+password = "` + adminSecret + `"
+[[auth.admins]]
+username = "\t "
+password = "` + admin2Secret + `"
 `,
-			wantContains: "auth.admin.password",
+			wantContains: "auth.admins[1].username",
 		},
 		{
-			name: "whitespace admin password",
+			name: "missing admin[0] password",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "admin"
+`,
+			wantContains: "auth.admins[0].password",
+		},
+		{
+			name: "whitespace admin[1] password",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.admins]]
+username = "admin2"
 password = " \t\n "
-[auth.user]
+`,
+			wantContains: "auth.admins[1].password",
+		},
+		{
+			name: "missing user[0] username",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.users]]
+password = "` + userSecret + `"
+`,
+			wantContains: "auth.users[0].username",
+		},
+		{
+			name: "whitespace user[1] username",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.users]]
 username = "user"
 password = "` + userSecret + `"
-`,
-			wantContains: "auth.admin.password",
-		},
-		{
-			name: "missing user username",
-			toml: `
-listen_addr = ":8080"
-db_path = "./data/resources.db"
-[auth]
-jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
-username = "admin"
-password = "` + adminSecret + `"
-[auth.user]
-password = "` + userSecret + `"
-`,
-			wantContains: "auth.user.username",
-		},
-		{
-			name: "whitespace user username",
-			toml: `
-listen_addr = ":8080"
-db_path = "./data/resources.db"
-[auth]
-jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
-username = "admin"
-password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "   "
+password = "` + user2Secret + `"
+`,
+			wantContains: "auth.users[1].username",
+		},
+		{
+			name: "missing user[0] password",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.users]]
+username = "user"
+`,
+			wantContains: "auth.users[0].password",
+		},
+		{
+			name: "whitespace user[1] password",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.users]]
+username = "user"
 password = "` + userSecret + `"
-`,
-			wantContains: "auth.user.username",
-		},
-		{
-			name: "missing user password",
-			toml: `
-listen_addr = ":8080"
-db_path = "./data/resources.db"
-[auth]
-jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
-username = "admin"
-password = "` + adminSecret + `"
-[auth.user]
-username = "user"
-`,
-			wantContains: "auth.user.password",
-		},
-		{
-			name: "whitespace user password",
-			toml: `
-listen_addr = ":8080"
-db_path = "./data/resources.db"
-[auth]
-jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
-username = "admin"
-password = "` + adminSecret + `"
-[auth.user]
-username = "user"
+[[auth.users]]
+username = "user2"
 password = "    "
 `,
-			wantContains: "auth.user.password",
+			wantContains: "auth.users[1].password",
 		},
 		{
-			name: "colliding usernames exact",
+			name: "duplicate admin-admin usernames",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
+username = "ops"
+password = "` + adminSecret + `"
+[[auth.admins]]
+username = "  ops  "
+password = "` + admin2Secret + `"
+`,
+			wantContains: "distinct",
+		},
+		{
+			name: "duplicate user-user usernames",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
+username = "admin"
+password = "` + adminSecret + `"
+[[auth.users]]
+username = "dev"
+password = "` + userSecret + `"
+[[auth.users]]
+username = "\tdev\t"
+password = "` + user2Secret + `"
+`,
+			wantContains: "distinct",
+		},
+		{
+			name: "duplicate admin-user usernames exact",
+			toml: `
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+[auth]
+jwt_secret = "` + testValidJWTSecret + `"
+[[auth.admins]]
 username = "shared"
 password = "` + adminSecret + `"
-[auth.user]
+[[auth.users]]
 username = "shared"
 password = "` + userSecret + `"
 `,
 			wantContains: "distinct",
 		},
 		{
-			name: "colliding usernames with whitespace padding",
+			name: "duplicate admin-user usernames with whitespace padding",
 			toml: `
 listen_addr = ":8080"
 db_path = "./data/resources.db"
 [auth]
 jwt_secret = "` + testValidJWTSecret + `"
-[auth.admin]
+[[auth.admins]]
 username = "  shared  "
 password = "` + adminSecret + `"
-[auth.user]
-username = "shared"
+[[auth.users]]
+username = "user"
 password = "` + userSecret + `"
+[[auth.users]]
+username = "shared"
+password = "` + user2Secret + `"
 `,
 			wantContains: "distinct",
 		},
@@ -1120,7 +1269,7 @@ password = "` + userSecret + `"
 			if !strings.Contains(errMsg, tc.wantContains) {
 				t.Errorf("error %q does not contain %q", errMsg, tc.wantContains)
 			}
-			forbidden := append([]string{adminSecret, userSecret, testValidJWTSecret}, tc.noLeak...)
+			forbidden := append([]string{adminSecret, admin2Secret, userSecret, user2Secret, testValidJWTSecret}, tc.noLeak...)
 			for _, secret := range forbidden {
 				if secret != "" && strings.Contains(errMsg, secret) {
 					t.Errorf("error leaked secret %q: %q", secret, errMsg)
@@ -1155,16 +1304,16 @@ func TestAuthConfigTTLMethodsDirect(t *testing.T) {
 		}
 	})
 
-	t.Run("AccessTokenTTL rejects over-ceiling and invalid values", func(t *testing.T) {
-		for _, raw := range []string{"15m1s", "16m", "0s", "-1m", "bogus"} {
+	t.Run("AccessTokenTTL rejects sub-second, over-ceiling, and invalid values", func(t *testing.T) {
+		for _, raw := range []string{"500ms", "999ms", "15m1s", "16m", "0s", "-1m", "bogus"} {
 			if got, err := (AuthConfig{AccessTTL: raw}).AccessTokenTTL(); err == nil {
 				t.Errorf("AccessTokenTTL(%q) = %v, want error", raw, got)
 			}
 		}
 	})
 
-	t.Run("RefreshTokenTTL rejects over-ceiling and invalid values", func(t *testing.T) {
-		for _, raw := range []string{"2h1s", "3h", "0s", "-1h", "bogus"} {
+	t.Run("RefreshTokenTTL rejects sub-second, over-ceiling, and invalid values", func(t *testing.T) {
+		for _, raw := range []string{"500ms", "999ms", "2h1s", "3h", "0s", "-1h", "bogus"} {
 			if got, err := (AuthConfig{RefreshTTL: raw}).RefreshTokenTTL(); err == nil {
 				t.Errorf("RefreshTokenTTL(%q) = %v, want error", raw, got)
 			}
@@ -1178,19 +1327,40 @@ func TestValidateDirect(t *testing.T) {
 		DBPath:     "./data/resources.db",
 		Auth: AuthConfig{
 			JWTSecret: strings.Repeat("x", MinJWTSecretLen),
-			Admin:     Credentials{Username: "admin", Password: "p1"},
-			User:      Credentials{Username: "user", Password: "p2"},
+			Admins:    []Credentials{{Username: "admin", Password: "p1"}},
+			Users:     []Credentials{{Username: "user", Password: "p2"}},
 		},
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid.Validate() unexpected error: %v", err)
 	}
 
-	colliding := valid
-	colliding.Auth.Admin.Username = "  same  "
-	colliding.Auth.User.Username = "same"
-	if err := colliding.Validate(); err == nil {
-		t.Fatal("colliding.Validate() expected error, got nil")
+	adminOnly := valid
+	adminOnly.Auth.Users = nil
+	if err := adminOnly.Validate(); err != nil {
+		t.Fatalf("adminOnly.Validate() unexpected error: %v", err)
+	}
+
+	zeroAdmins := valid
+	zeroAdmins.Auth.Admins = nil
+	if err := zeroAdmins.Validate(); err == nil {
+		t.Fatal("zeroAdmins.Validate() expected error, got nil")
+	}
+
+	collidingAdminUser := valid
+	collidingAdminUser.Auth.Admins = []Credentials{{Username: "  same  ", Password: "p1"}}
+	collidingAdminUser.Auth.Users = []Credentials{{Username: "same", Password: "p2"}}
+	if err := collidingAdminUser.Validate(); err == nil {
+		t.Fatal("collidingAdminUser.Validate() expected error, got nil")
+	}
+
+	collidingAdmins := valid
+	collidingAdmins.Auth.Admins = []Credentials{
+		{Username: "dup", Password: "p1"},
+		{Username: " dup ", Password: "p2"},
+	}
+	if err := collidingAdmins.Validate(); err == nil {
+		t.Fatal("collidingAdmins.Validate() expected error, got nil")
 	}
 
 	shortSecret := "SUPER-SECRET-TOO-SHORT-31-CHARS"
@@ -1218,6 +1388,19 @@ func TestValidateDirect(t *testing.T) {
 	invertedTTLs.Auth.RefreshTTL = "5m"
 	if err := invertedTTLs.Validate(); err == nil {
 		t.Fatal("invertedTTLs.Validate() expected error when refresh_ttl < access_ttl, got nil")
+	}
+
+	subSecAccess := valid
+	subSecAccess.Auth.AccessTTL = "500ms"
+	if err := subSecAccess.Validate(); err == nil {
+		t.Fatal("subSecAccess.Validate() expected error when access_ttl < 1s, got nil")
+	}
+
+	subSecRefresh := valid
+	subSecRefresh.Auth.AccessTTL = "1s"
+	subSecRefresh.Auth.RefreshTTL = "500ms"
+	if err := subSecRefresh.Validate(); err == nil {
+		t.Fatal("subSecRefresh.Validate() expected error when refresh_ttl < 1s, got nil")
 	}
 
 	overAccess := valid

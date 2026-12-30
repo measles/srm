@@ -50,8 +50,14 @@ func testServerConfig(dbPath string) config.Config {
 		DBPath:     dbPath,
 		Auth: config.AuthConfig{
 			JWTSecret: testServerJWTSecret,
-			Admin:     config.Credentials{Username: "admin", Password: "admin-e2e-password"},
-			User:      config.Credentials{Username: "user", Password: "user-e2e-password"},
+			Admins: []config.Credentials{
+				{Username: "admin", Password: "admin-e2e-password"},
+				{Username: "admin2", Password: "admin2-e2e-password"},
+			},
+			Users: []config.Credentials{
+				{Username: "user", Password: "user-e2e-password"},
+				{Username: "user2", Password: "user2-e2e-password"},
+			},
 		},
 	}
 }
@@ -214,8 +220,8 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	}
 
 	// 3. Mint stateless JWT pairs via POST /api/v1/auth/login on Instance 1.
-	adminTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.Admin.Username, cfg.Auth.Admin.Password)
-	userTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.User.Username, cfg.Auth.User.Password)
+	adminTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.Admins[0].Username, cfg.Auth.Admins[0].Password)
+	userTokens := apiLoginE2E(t, client, baseURL1, cfg.Auth.Users[0].Username, cfg.Auth.Users[0].Password)
 
 	// 4. Admin creates resource with explicit "icon":"laptop" using Bearer JWT -> 201
 	code, _, _, body = doHTTP(
@@ -248,7 +254,7 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	if err := json.Unmarshal(body, &booked); err != nil {
 		t.Fatalf("unmarshal booked resource: %v", err)
 	}
-	if booked.State != model.StateBooked || booked.Booking == nil || booked.Booking.BookedBy != cfg.Auth.User.Username || booked.Booking.Duration != "2h" {
+	if booked.State != model.StateBooked || booked.Booking == nil || booked.Booking.BookedBy != cfg.Auth.Users[0].Username || booked.Booking.Duration != "2h" {
 		t.Fatalf("unexpected booked resource: %+v", booked)
 	}
 
@@ -309,7 +315,7 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	if got.State != model.StateBooked || got.Booking == nil {
 		t.Fatalf("persisted resource lost booking state: %+v", got)
 	}
-	if got.Booking.BookedBy != cfg.Auth.User.Username || got.Booking.Duration != "2h" ||
+	if got.Booking.BookedBy != cfg.Auth.Users[0].Username || got.Booking.Duration != "2h" ||
 		!got.Booking.BookedAt.Equal(booked.Booking.BookedAt) ||
 		!got.Booking.BookedUntil.Equal(booked.Booking.BookedUntil) {
 		t.Errorf("persisted booking mismatch: got %+v, want %+v", got.Booking, booked.Booking)
@@ -318,8 +324,8 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	// 8. Admin signs in via HTML Web UI POST /login on Instance 2, receives HttpOnly JWT cookies,
 	// and views dashboard with persisted booking, icons, Force Release, and Log off button.
 	loginForm := url.Values{
-		"username": {cfg.Auth.Admin.Username},
-		"password": {cfg.Auth.Admin.Password},
+		"username": {cfg.Auth.Admins[0].Username},
+		"password": {cfg.Auth.Admins[0].Password},
 	}.Encode()
 	code, hdr, adminCookies, _ := doHTTP(
 		t, client, http.MethodPost, baseURL2+"/login",
@@ -373,8 +379,8 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 
 	// Verify user HTML dashboard also renders user.svg + persisted device-laptop.svg over real TCP.
 	userLoginForm := url.Values{
-		"username": {cfg.Auth.User.Username},
-		"password": {cfg.Auth.User.Password},
+		"username": {cfg.Auth.Users[0].Username},
+		"password": {cfg.Auth.Users[0].Password},
 	}.Encode()
 	code, hdr, userCookies, _ := doHTTP(
 		t, client, http.MethodPost, baseURL2+"/login",
@@ -423,6 +429,29 @@ func TestRunLifecycleAndPersistenceAcrossRestart(t *testing.T) {
 	if !clearedAccess || !clearedRefresh {
 		t.Errorf("POST /ui/logout did not clear both JWT cookies: %+v", logoutCookies)
 	}
+
+	// 10. Multi-user authorization across restart: user2 cannot release user's persisted booking;
+	// admin2 can force-release it.
+	user2Tokens := apiLoginE2E(t, client, baseURL2, cfg.Auth.Users[1].Username, cfg.Auth.Users[1].Password)
+	admin2Tokens := apiLoginE2E(t, client, baseURL2, cfg.Auth.Admins[1].Username, cfg.Auth.Admins[1].Password)
+	releaseURL := fmt.Sprintf("%s/api/v1/resources/%d/release", baseURL2, created.ID)
+
+	code, _, _, body = doHTTP(t, client, http.MethodPost, releaseURL, "", "", user2Tokens.AccessToken, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("user2 release of persisted user booking status = %d, want 403 (body=%q)", code, string(body))
+	}
+
+	code, _, _, body = doHTTP(t, client, http.MethodPost, releaseURL, "", "", admin2Tokens.AccessToken, nil)
+	if code != http.StatusOK {
+		t.Fatalf("admin2 force-release of persisted user booking status = %d, want 200 (body=%q)", code, string(body))
+	}
+	var forceReleased model.Resource
+	if err := json.Unmarshal(body, &forceReleased); err != nil {
+		t.Fatalf("unmarshal force-released resource: %v", err)
+	}
+	if forceReleased.State != model.StateAvailable || forceReleased.Booking != nil {
+		t.Fatalf("expected available after admin2 force-release, got %+v", forceReleased)
+	}
 }
 
 func TestRunInvalidConfigAndListenErrors(t *testing.T) {
@@ -440,8 +469,8 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
 					JWTSecret: testServerJWTSecret,
-					Admin:     config.Credentials{Username: "admin", Password: "p1"},
-					User:      config.Credentials{Username: "user", Password: "p2"},
+					Admins:    []config.Credentials{{Username: "admin", Password: "p1"}},
+					Users:     []config.Credentials{{Username: "user", Password: "p2"}},
 				},
 			},
 		},
@@ -454,26 +483,51 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 			},
 		},
 		{
+			name: "zero admins",
+			cfg: config.Config{
+				ListenAddr: "127.0.0.1:0",
+				DBPath:     validDB,
+				Auth: config.AuthConfig{
+					JWTSecret: testServerJWTSecret,
+					Users:     []config.Credentials{{Username: "user", Password: "p2"}},
+				},
+			},
+		},
+		{
 			name: "short jwt_secret",
 			cfg: config.Config{
 				ListenAddr: "127.0.0.1:0",
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
 					JWTSecret: shortSecret,
-					Admin:     config.Credentials{Username: "admin", Password: "p1"},
-					User:      config.Credentials{Username: "user", Password: "p2"},
+					Admins:    []config.Credentials{{Username: "admin", Password: "p1"}},
+					Users:     []config.Credentials{{Username: "user", Password: "p2"}},
 				},
 			},
 		},
 		{
-			name: "colliding usernames",
+			name: "colliding usernames across roles",
 			cfg: config.Config{
 				ListenAddr: "127.0.0.1:0",
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
 					JWTSecret: testServerJWTSecret,
-					Admin:     config.Credentials{Username: "same", Password: "p1"},
-					User:      config.Credentials{Username: "same", Password: "p2"},
+					Admins:    []config.Credentials{{Username: "same", Password: "p1"}},
+					Users:     []config.Credentials{{Username: "same", Password: "p2"}},
+				},
+			},
+		},
+		{
+			name: "colliding usernames within admins",
+			cfg: config.Config{
+				ListenAddr: "127.0.0.1:0",
+				DBPath:     validDB,
+				Auth: config.AuthConfig{
+					JWTSecret: testServerJWTSecret,
+					Admins: []config.Credentials{
+						{Username: "dup-admin", Password: "p1"},
+						{Username: "dup-admin", Password: "p2"},
+					},
 				},
 			},
 		},
@@ -484,8 +538,8 @@ func TestRunInvalidConfigAndListenErrors(t *testing.T) {
 				DBPath:     validDB,
 				Auth: config.AuthConfig{
 					JWTSecret: testServerJWTSecret,
-					Admin:     config.Credentials{Username: "admin", Password: "p1"},
-					User:      config.Credentials{Username: "user", Password: "p2"},
+					Admins:    []config.Credentials{{Username: "admin", Password: "p1"}},
+					Users:     []config.Credentials{{Username: "user", Password: "p2"}},
 				},
 			},
 		},
