@@ -147,6 +147,81 @@ func (s *SQLiteStore) Now() time.Time {
 	return s.now().UTC()
 }
 
+// withImmediateTx executes fn inside an explicit SQLite BEGIN IMMEDIATE transaction
+// on a single acquired connection so concurrent writers serialize deterministically.
+func (s *SQLiteStore) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite conn: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin immediate tx: %w", err)
+	}
+
+	if err := fn(conn); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return err
+	}
+
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return fmt.Errorf("commit immediate tx: %w", err)
+	}
+	return nil
+}
+
+func expireStale(ctx context.Context, conn *sql.Conn, now time.Time) error {
+	nowStr := formatTime(now)
+	_, err := conn.ExecContext(
+		ctx,
+		`UPDATE resources
+		 SET state = ?,
+		     booked_by = NULL,
+		     booking_duration = NULL,
+		     booked_at = NULL,
+		     booked_until = NULL,
+		     updated_at = ?
+		 WHERE state = ? AND booked_until <= ?`,
+		string(model.StateAvailable), nowStr, string(model.StateBooked), nowStr,
+	)
+	if err != nil {
+		return fmt.Errorf("expire stale leases: %w", err)
+	}
+	return nil
+}
+
+func getByID(ctx context.Context, conn *sql.Conn, id int64) (model.Resource, error) {
+	row := conn.QueryRowContext(
+		ctx,
+		`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
+		 FROM resources
+		 WHERE id = ?`,
+		id,
+	)
+	r, err := scanResource(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.Resource{}, ErrNotFound
+		}
+		return model.Resource{}, fmt.Errorf("get resource %d: %w", id, err)
+	}
+	return r, nil
+}
+
+func resourceExists(ctx context.Context, conn *sql.Conn, id int64) (bool, error) {
+	var dummy int
+	err := conn.QueryRowContext(ctx, `SELECT 1 FROM resources WHERE id = ?`, id).Scan(&dummy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check resource %d existence: %w", id, err)
+	}
+	return true, nil
+}
+
 // Create inserts a new available resource with the given trimmed name and description.
 func (s *SQLiteStore) Create(ctx context.Context, name, description string) (model.Resource, error) {
 	name = strings.TrimSpace(name)
@@ -185,51 +260,62 @@ func (s *SQLiteStore) Create(ctx context.Context, name, description string) (mod
 	}, nil
 }
 
-// List returns all managed resources ordered by ascending ID.
+// List expires any stale leases and returns all managed resources ordered by ascending ID.
 func (s *SQLiteStore) List(ctx context.Context) ([]model.Resource, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
-		 FROM resources
-		 ORDER BY id ASC`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list resources: %w", err)
-	}
-	defer rows.Close()
-
-	resources := make([]model.Resource, 0)
-	for rows.Next() {
-		r, err := scanResource(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan resource: %w", err)
+	var resources []model.Resource
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := expireStale(ctx, conn, s.Now()); err != nil {
+			return err
 		}
-		resources = append(resources, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate resources: %w", err)
-	}
 
+		rows, err := conn.QueryContext(
+			ctx,
+			`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
+			 FROM resources
+			 ORDER BY id ASC`,
+		)
+		if err != nil {
+			return fmt.Errorf("list resources: %w", err)
+		}
+		defer rows.Close()
+
+		resources = make([]model.Resource, 0)
+		for rows.Next() {
+			r, err := scanResource(rows)
+			if err != nil {
+				return fmt.Errorf("scan resource: %w", err)
+			}
+			resources = append(resources, r)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate resources: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	return resources, nil
 }
 
-// Get returns a single managed resource by ID.
+// Get expires any stale leases and returns a single managed resource by ID.
 func (s *SQLiteStore) Get(ctx context.Context, id int64) (model.Resource, error) {
-	row := s.db.QueryRowContext(
-		ctx,
-		`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
-		 FROM resources
-		 WHERE id = ?`,
-		id,
-	)
-	r, err := scanResource(row)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return model.Resource{}, ErrNotFound
+	var resource model.Resource
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := expireStale(ctx, conn, s.Now()); err != nil {
+			return err
 		}
-		return model.Resource{}, fmt.Errorf("get resource %d: %w", id, err)
+		r, err := getByID(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		resource = r
+		return nil
+	})
+	if err != nil {
+		return model.Resource{}, err
 	}
-	return r, nil
+	return resource, nil
 }
 
 // Update updates a resource's name and description while preserving any active booking state.
@@ -239,65 +325,204 @@ func (s *SQLiteStore) Update(ctx context.Context, id int64, name, description st
 		return model.Resource{}, fmt.Errorf("%w: resource name must not be empty", ErrInvalidInput)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return model.Resource{}, fmt.Errorf("begin update tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	nowStr := formatTime(s.Now())
-	res, err := tx.ExecContext(
-		ctx,
-		`UPDATE resources SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
-		name, description, nowStr, id,
-	)
-	if err != nil {
-		if isUniqueConstraintErr(err) {
-			return model.Resource{}, fmt.Errorf("%w: %s", ErrConflict, name)
+	var updated model.Resource
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		now := s.Now()
+		if err := expireStale(ctx, conn, now); err != nil {
+			return err
 		}
-		return model.Resource{}, fmt.Errorf("update resource %d: %w", id, err)
-	}
 
-	affected, err := res.RowsAffected()
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE resources SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
+			name, description, formatTime(now), id,
+		)
+		if err != nil {
+			if isUniqueConstraintErr(err) {
+				return fmt.Errorf("%w: %s", ErrConflict, name)
+			}
+			return fmt.Errorf("update resource %d: %w", id, err)
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("rows affected on update %d: %w", id, err)
+		}
+		if affected == 0 {
+			return ErrNotFound
+		}
+
+		r, err := getByID(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		updated = r
+		return nil
+	})
 	if err != nil {
-		return model.Resource{}, fmt.Errorf("rows affected on update %d: %w", id, err)
-	}
-	if affected == 0 {
-		return model.Resource{}, ErrNotFound
-	}
-
-	row := tx.QueryRowContext(
-		ctx,
-		`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
-		 FROM resources
-		 WHERE id = ?`,
-		id,
-	)
-	updated, err := scanResource(row)
-	if err != nil {
-		return model.Resource{}, fmt.Errorf("reload resource %d: %w", id, err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return model.Resource{}, fmt.Errorf("commit update tx: %w", err)
+		return model.Resource{}, err
 	}
 	return updated, nil
 }
 
-// Delete removes a resource by ID.
+// Delete removes an available resource by ID. Actively booked resources are rejected
+// with ErrResourceBooked after expiring any stale leases.
 func (s *SQLiteStore) Delete(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM resources WHERE id = ?`, id)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := expireStale(ctx, conn, s.Now()); err != nil {
+			return err
+		}
+
+		res, err := conn.ExecContext(
+			ctx,
+			`DELETE FROM resources WHERE id = ? AND state = ?`,
+			id, string(model.StateAvailable),
+		)
+		if err != nil {
+			return fmt.Errorf("delete resource %d: %w", id, err)
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("rows affected on delete %d: %w", id, err)
+		}
+		if affected > 0 {
+			return nil
+		}
+
+		exists, err := resourceExists(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+		return ErrResourceBooked
+	})
+}
+
+// Book atomically transitions an available resource to booked for duration d starting now.
+// Stale leases are expired first; actively booked resources return ErrResourceBooked.
+func (s *SQLiteStore) Book(ctx context.Context, id int64, bookedBy, rawDuration string, d time.Duration) (model.Resource, error) {
+	bookedBy = strings.TrimSpace(bookedBy)
+	rawDuration = strings.TrimSpace(rawDuration)
+	if bookedBy == "" {
+		return model.Resource{}, fmt.Errorf("%w: booked_by must not be empty", ErrInvalidInput)
+	}
+	if rawDuration == "" || d <= 0 {
+		return model.Resource{}, fmt.Errorf("%w: booking duration must be positive", ErrInvalidInput)
+	}
+
+	var booked model.Resource
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		now := s.Now()
+		if err := expireStale(ctx, conn, now); err != nil {
+			return err
+		}
+
+		nowStr := formatTime(now)
+		untilStr := formatTime(now.Add(d))
+
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE resources
+			 SET state = ?,
+			     booked_by = ?,
+			     booking_duration = ?,
+			     booked_at = ?,
+			     booked_until = ?,
+			     updated_at = ?
+			 WHERE id = ? AND state = ?`,
+			string(model.StateBooked), bookedBy, rawDuration, nowStr, untilStr, nowStr,
+			id, string(model.StateAvailable),
+		)
+		if err != nil {
+			return fmt.Errorf("book resource %d: %w", id, err)
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("rows affected on book %d: %w", id, err)
+		}
+		if affected == 0 {
+			exists, err := resourceExists(ctx, conn, id)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return ErrNotFound
+			}
+			return ErrResourceBooked
+		}
+
+		r, err := getByID(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		booked = r
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("delete resource %d: %w", id, err)
+		return model.Resource{}, err
 	}
-	affected, err := res.RowsAffected()
+	return booked, nil
+}
+
+// Release transitions an actively booked resource back to available.
+// Non-admin callers may release only bookings they own (booked_by == actorUsername);
+// admins may force-release any active booking. Already available or expired resources
+// return ErrNotBooked.
+func (s *SQLiteStore) Release(ctx context.Context, id int64, actorUsername string, isAdmin bool) (model.Resource, error) {
+	actorUsername = strings.TrimSpace(actorUsername)
+	if actorUsername == "" {
+		return model.Resource{}, fmt.Errorf("%w: actor username must not be empty", ErrInvalidInput)
+	}
+
+	var released model.Resource
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		now := s.Now()
+		if err := expireStale(ctx, conn, now); err != nil {
+			return err
+		}
+
+		current, err := getByID(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		if current.State != model.StateBooked {
+			return ErrNotBooked
+		}
+		if !isAdmin && (current.Booking == nil || current.Booking.BookedBy != actorUsername) {
+			return ErrForbidden
+		}
+
+		_, err = conn.ExecContext(
+			ctx,
+			`UPDATE resources
+			 SET state = ?,
+			     booked_by = NULL,
+			     booking_duration = NULL,
+			     booked_at = NULL,
+			     booked_until = NULL,
+			     updated_at = ?
+			 WHERE id = ?`,
+			string(model.StateAvailable), formatTime(now), id,
+		)
+		if err != nil {
+			return fmt.Errorf("release resource %d: %w", id, err)
+		}
+
+		r, err := getByID(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		released = r
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("rows affected on delete %d: %w", id, err)
+		return model.Resource{}, err
 	}
-	if affected == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return released, nil
 }
 
 type rowScanner interface {
