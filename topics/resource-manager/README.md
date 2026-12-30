@@ -8,4 +8,4 @@ governed by the **SDLC** method bound at [`agents/sdlc.md`](agents/sdlc.md)
 
 - **Control loop:** [`status.md`](status.md) (dashboard) · [`review.md`](review.md) (per-edge verdicts & open decisions)
 - **Pipeline:** [`notes/index.md`](notes/index.md) → [`objective.md`](objective.md) [+ [`context.md`](context.md)] → [`requirements.md`](requirements.md) [+ [`constraints.md`](constraints.md)] → [`design.md`](design.md) → [`spec.md`](spec.md) → [`roadmap.md`](roadmap.md) → [`outcome.md`](outcome.md)
-- **Sessions:** [`../../sessions/resource-manager/session01/prompt.md`](../../sessions/resource-manager/session01/prompt.md)
+- **Sessions:** [`../../sessions/resource-manager/session02/prompt.md`](../../sessions/resource-manager/session02/prompt.md) (next: revalidation handover; prior: [`session01/report.md`](../../sessions/resource-manager/session01/report.md))

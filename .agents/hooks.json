@@ -1,0 +1,17 @@
+{
+  "repo-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/repo_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
