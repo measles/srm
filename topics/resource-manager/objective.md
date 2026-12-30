@@ -10,9 +10,11 @@ Derived from: notes/01-initial-brief.md, notes/talk/01-decision-rulings.md
 
 Deliver a simple, self-contained **Go** web application (built with **Gin**, configured via **TOML**,
 and backed by a **local SQLite** file via pure-Go `modernc.org/sqlite`) exposing both a **server-rendered
-HTML Web UI** and a **JSON REST API** so authenticated users can inspect shared resources, admins can
-manage resource metadata, and users/admins can book resources for duration-based leases (starting `now`,
-tagged with the authenticated username) with both automatic expiry and manual release.
+HTML Web UI** and a **JSON REST API** protected by **unified stateless JWT authentication** (`access`
+token TTL `<= 15m`, sliding `refresh` token TTL `<= 2h`) so authenticated users can inspect shared
+resources, admins can manage resource metadata, and users/admins can book resources for duration-based
+leases (starting `now`, tagged with the authenticated username) with both automatic expiry and manual
+release.
 
 ## Success criteria
 
@@ -22,13 +24,15 @@ tagged with the authenticated username) with both automatic expiry and manual re
   string starting `now`, automatically recording `booked_by` as the authenticated username, with both
   deterministic automatic release upon expiry and manual release (owner or admin force-release),
   persisted locally in SQLite across calls and restarts.
-- **Dual interface & clear auth:** Both the embedded HTML Web UI (`GET /`) and JSON REST API
-  (`/api/v1/resources`) enforce two-account HTTP Basic Auth loaded from TOML config.
-- **Simplicity & testability:** Minimal, idiomatic Go codebase with automated unit, concurrency,
-  clock-driven expiry, and HTTP integration tests and zero external runtime services.
+- **Dual interface & stateless JWT auth:** Both the embedded HTML Web UI (`/login`, `GET /`, `Log off`)
+  and JSON REST API (`/api/v1/auth/login`, `/api/v1/auth/refresh`, `/api/v1/resources`) enforce
+  two-account stateless HS256 JWT auth (`access <= 15m`, sliding `refresh <= 2h`) backed by TOML config.
+- **Simplicity & testability:** Minimal, idiomatic Go codebase with zero external JWT libraries,
+  automated unit, concurrency, clock-driven expiry, and HTTP integration tests, and zero external
+  runtime services.
 
 ## Out of scope (initial release)
 
 - Future/scheduled reservations starting later than `now`, or queued multi-booking calendars.
 - Historical booking audit logs beyond current active state.
-- Multi-tenant organizations, self-service registration, OAuth2/OIDC, or external RDBMS servers.
+- Server-side session revocation tables, multi-tenant organizations, OAuth2/OIDC, or external RDBMS servers.
