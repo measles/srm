@@ -1,0 +1,31 @@
+# Git and workspace tooling
+.git
+.gitignore
+.agents
+
+# Local secrets, runtime config, and SQLite databases
+config.toml
+config.*.toml
+data
+*.db
+*.db-wal
+*.db-shm
+**/*.db
+**/*.db-wal
+**/*.db-shm
+
+# Compiled binaries and test outputs
+resource-manager
+server
+*.test
+*.out
+
+# Documentation and SDLC artifacts
+topics
+sessions
+AGENTS.md
+CLAUDE.md
+README.md
+Makefile
+Dockerfile
+.dockerignore

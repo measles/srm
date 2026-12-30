@@ -19,8 +19,9 @@ A simple, self-contained **Go** web application built with **Gin** and backed by
 
 ## Prerequisites
 
-- **Go `1.24.4`** (or compatible Go toolchain)
-- **GNU Make** (for `Makefile` targets)
+- **Go `1.24.4`** (or compatible Go toolchain) — for local builds/tests
+- **GNU Make** — for `Makefile` targets
+- **Docker** or **Podman** *(optional)* — for container image builds/runs
 
 ## Configuration
 
@@ -59,7 +60,7 @@ Validation rules:
 
 ## Makefile Targets
 
-Use the root [`Makefile`](Makefile) for common local build, execution, and test tasks:
+Use the root [`Makefile`](Makefile) for common local build, execution, test, and container tasks:
 
 | Target | Command | Description |
 |---|---|---|
@@ -69,12 +70,19 @@ Use the root [`Makefile`](Makefile) for common local build, execution, and test 
 | `test` | `make test` | Run `go vet ./...` and all Go tests with `-race -count=1` |
 | `vet` | `make vet` | Run `go vet ./...` across all packages |
 | `clean` | `make clean` | Remove the compiled `./resource-manager` binary |
+| `docker-build` | `make docker-build` | Build the container image using Docker (`IMAGE=resource-manager:latest`) |
+| `podman-build` | `make podman-build` | Build the container image using Podman (`IMAGE=resource-manager:latest`) |
+| `docker-run` | `make docker-run` | Run the container using Docker with mounted `CONFIG` and persistent `/data` volume |
+| `podman-run` | `make podman-run` | Run the container using Podman with mounted `CONFIG` and persistent `/data` volume |
 
 Override variables as needed, for example:
 
 ```bash
 make run CONFIG=my-config.toml
 make build BINARY=server
+make docker-build IMAGE_TAG=v1.0.0
+make podman-build IMAGE_NAME=myorg/resource-manager IMAGE_TAG=v1.0.0
+make podman-run PORT=9090 CONFIG=config.toml
 ```
 
 ## Building and Running Locally
@@ -107,6 +115,67 @@ To run all tests directly without Make:
 ```bash
 GOTOOLCHAIN=local go vet ./...
 GOTOOLCHAIN=local go test -race -count=1 ./...
+```
+
+## Container Image (Docker / Podman)
+
+The repository includes a multi-stage [`Dockerfile`](Dockerfile) (compatible with both **Docker** and **Podman**) and a [`.dockerignore`](.dockerignore) file:
+
+- **Builder stage (`golang:1.24.4-alpine`):** Compiles a static pure-Go binary (`CGO_ENABLED=0`) using `modernc.org/sqlite` with no C toolchain required.
+- **Runtime stage (`alpine:3.21`):** Runs as non-root user `app` (UID/GID `1000`), sets `RM_CONFIG=/etc/resource-manager/config.toml`, exposes port `8080`, and declares `/data` as the SQLite persistence volume.
+- **Secret isolation:** `.dockerignore` excludes `config.toml` and local SQLite files so credentials and local databases are never baked into the image; mount your config read-only at runtime.
+
+### Building the Image
+
+Using Make:
+
+```bash
+# With Docker
+make docker-build
+
+# With Podman
+make podman-build
+
+# Custom image name/tag
+make docker-build IMAGE_NAME=myorg/resource-manager IMAGE_TAG=v1.0.0
+make podman-build IMAGE_NAME=myorg/resource-manager IMAGE_TAG=v1.0.0
+```
+
+Or directly with Docker / Podman:
+
+```bash
+docker build -t resource-manager:latest .
+podman build -t resource-manager:latest .
+```
+
+### Running the Container
+
+Prepare a local `config.toml` (copied from `config.example.toml`) with `db_path = "/data/resources.db"` (so SQLite writes inside the mounted `/data` volume) and a strong `jwt_secret` (`>= 32` characters). Because `WORKDIR` inside the container is `/data`, the default `db_path = "./data/resources.db"` also resolves inside `/data`, though setting `db_path = "/data/resources.db"` is clearest.
+
+Using Make:
+
+```bash
+# With Docker
+make docker-run
+
+# With Podman
+make podman-run
+```
+
+Or directly with Docker / Podman:
+
+```bash
+# Docker
+docker run --rm -p 8080:8080 \
+  -v "$(pwd)/config.toml:/etc/resource-manager/config.toml:ro" \
+  -v resource-manager-data:/data \
+  resource-manager:latest
+
+# Podman (add ,Z to bind mounts on SELinux-enforcing hosts such as Fedora/RHEL)
+podman run --rm -p 8080:8080 \
+  -v "$(pwd)/config.toml:/etc/resource-manager/config.toml:ro" \
+  -v resource-manager-data:/data \
+  resource-manager:latest
 ```
 
 ## Usage Examples
@@ -159,7 +228,9 @@ Once running on `http://localhost:8080`:
 
 ```text
 .
-├── Makefile                    # Local build, run, vet, test, and clean targets
+├── Dockerfile                  # Multi-stage static Go build (Docker & Podman compatible)
+├── .dockerignore               # Excludes local secrets, DBs, git & docs from build context
+├── Makefile                    # Local build, run, vet, test, clean & Docker/Podman targets
 ├── config.example.toml         # Sample TOML configuration (incl. jwt_secret & TTLs)
 ├── cmd/server/                 # Server entrypoint & graceful shutdown
 ├── internal/

@@ -2,10 +2,18 @@ GO ?= GOTOOLCHAIN=local go
 BINARY ?= resource-manager
 CONFIG ?= config.toml
 
-.PHONY: help build run test vet clean
+IMAGE_NAME ?= resource-manager
+IMAGE_TAG ?= latest
+IMAGE ?= $(IMAGE_NAME):$(IMAGE_TAG)
+DOCKER ?= docker
+PODMAN ?= podman
+PORT ?= 8080
+CONTAINER_VOLUME ?= resource-manager-data
+
+.PHONY: help build run test vet clean docker-build podman-build docker-run podman-run
 
 help: ## Show available targets
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
 build: ## Build the server binary locally
 	$(GO) build -o "$(BINARY)" ./cmd/server
@@ -25,3 +33,31 @@ test: vet ## Run go vet and all Go tests with race detector
 
 clean: ## Remove built binary
 	rm -f "$(BINARY)"
+
+docker-build: ## Build container image with Docker (IMAGE=name:tag)
+	$(DOCKER) build -t "$(IMAGE)" .
+
+podman-build: ## Build container image with Podman (IMAGE=name:tag)
+	$(PODMAN) build -t "$(IMAGE)" .
+
+docker-run: ## Run container with Docker mounting CONFIG and persistent /data volume
+	@if [ ! -f "$(CONFIG)" ]; then \
+		echo "Error: config file '$(CONFIG)' not found. Run: cp config.example.toml '$(CONFIG)'" >&2; \
+		exit 1; \
+	fi
+	cfg_dir="$$(cd -- "$$(dirname -- "$(CONFIG)")" && pwd)" && \
+	$(DOCKER) run --rm -p "$(PORT):8080" \
+		-v "$${cfg_dir%/}/$$(basename -- "$(CONFIG)"):/etc/resource-manager/config.toml:ro" \
+		-v "$(CONTAINER_VOLUME):/data" \
+		"$(IMAGE)"
+
+podman-run: ## Run container with Podman mounting CONFIG and persistent /data volume
+	@if [ ! -f "$(CONFIG)" ]; then \
+		echo "Error: config file '$(CONFIG)' not found. Run: cp config.example.toml '$(CONFIG)'" >&2; \
+		exit 1; \
+	fi
+	cfg_dir="$$(cd -- "$$(dirname -- "$(CONFIG)")" && pwd)" && \
+	$(PODMAN) run --rm -p "$(PORT):8080" \
+		-v "$${cfg_dir%/}/$$(basename -- "$(CONFIG)"):/etc/resource-manager/config.toml:ro" \
+		-v "$(CONTAINER_VOLUME):/data" \
+		"$(IMAGE)"
