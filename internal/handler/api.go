@@ -1,0 +1,184 @@
+package handler
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"resource-manager/internal/auth"
+	"resource-manager/internal/duration"
+	"resource-manager/internal/model"
+	"resource-manager/internal/store"
+)
+
+func (h *Handler) health(c *gin.Context) {
+	if err := h.store.Ping(c.Request.Context()); err != nil {
+		c.JSON(http.StatusServiceUnavailable, model.ErrorResponse{Error: "database unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+func (h *Handler) listResources(c *gin.Context) {
+	resources, err := h.store.List(c.Request.Context())
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resources)
+}
+
+func (h *Handler) getResource(c *gin.Context) {
+	id, err := parseResourceID(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+	resource, err := h.store.Get(c.Request.Context(), id)
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resource)
+}
+
+func (h *Handler) createResource(c *gin.Context) {
+	var req model.CreateResourceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "invalid JSON payload"})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "name must not be empty"})
+		return
+	}
+
+	resource, err := h.store.Create(c.Request.Context(), name, req.Description)
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, resource)
+}
+
+func (h *Handler) updateResource(c *gin.Context) {
+	id, err := parseResourceID(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	var req model.UpdateResourceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "invalid JSON payload"})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "name must not be empty"})
+		return
+	}
+
+	resource, err := h.store.Update(c.Request.Context(), id, name, req.Description)
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resource)
+}
+
+func (h *Handler) deleteResource(c *gin.Context) {
+	id, err := parseResourceID(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+	if err := h.store.Delete(c.Request.Context(), id); err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (h *Handler) bookResource(c *gin.Context) {
+	id, err := parseResourceID(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	var req model.BookResourceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: "invalid JSON payload"})
+		return
+	}
+	rawDur := strings.TrimSpace(req.Duration)
+	parsedDur, err := duration.Parse(rawDur)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	principal, ok := auth.FromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, model.ErrorResponse{Error: "unauthorized"})
+		return
+	}
+
+	resource, err := h.store.Book(c.Request.Context(), id, principal.Username, rawDur, parsedDur)
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resource)
+}
+
+func (h *Handler) releaseResource(c *gin.Context) {
+	id, err := parseResourceID(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	principal, ok := auth.FromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, model.ErrorResponse{Error: "unauthorized"})
+		return
+	}
+
+	resource, err := h.store.Release(c.Request.Context(), id, principal.Username, principal.Role == auth.RoleAdmin)
+	if err != nil {
+		writeStoreError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, resource)
+}
+
+func parseResourceID(raw string) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid resource id")
+	}
+	return id, nil
+}
+
+func writeStoreError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, store.ErrInvalidInput):
+		c.JSON(http.StatusBadRequest, model.ErrorResponse{Error: err.Error()})
+	case errors.Is(err, store.ErrNotFound):
+		c.JSON(http.StatusNotFound, model.ErrorResponse{Error: err.Error()})
+	case errors.Is(err, store.ErrForbidden):
+		c.JSON(http.StatusForbidden, model.ErrorResponse{Error: err.Error()})
+	case errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrResourceBooked),
+		errors.Is(err, store.ErrNotBooked):
+		c.JSON(http.StatusConflict, model.ErrorResponse{Error: err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, model.ErrorResponse{Error: "internal server error"})
+	}
+}
