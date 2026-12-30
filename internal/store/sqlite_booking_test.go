@@ -50,7 +50,7 @@ func TestBookHappyPathAndValidation(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	created, err := st.Create(ctx, "Lab Box 1", "Test rig")
+	created, err := st.Create(ctx, "Lab Box 1", "Test rig", model.IconLaptop)
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
@@ -93,6 +93,9 @@ func TestBookHappyPathAndValidation(t *testing.T) {
 	wantUntil := t1.Add(2 * time.Hour)
 	if booked.State != model.StateBooked {
 		t.Errorf("State = %q, want %q", booked.State, model.StateBooked)
+	}
+	if booked.Icon != model.IconLaptop {
+		t.Errorf("Icon = %q, want %q", booked.Icon, model.IconLaptop)
 	}
 	if booked.Booking == nil {
 		t.Fatal("Booking is nil, want non-nil")
@@ -147,7 +150,7 @@ func TestDeterministicAutoExpiry(t *testing.T) {
 		t.Cleanup(func() { _ = st.Close() })
 
 		ctx := context.Background()
-		res, err := st.Create(ctx, "Server X", "Auto-expiry test")
+		res, err := st.Create(ctx, "Server X", "Auto-expiry test", model.IconChip)
 		if err != nil {
 			t.Fatalf("Create() error: %v", err)
 		}
@@ -277,7 +280,7 @@ func TestManualAndForceRelease(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	res, err := st.Create(ctx, "Build Runner 1", "Linux")
+	res, err := st.Create(ctx, "Build Runner 1", "Linux", model.IconGear)
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
@@ -367,7 +370,7 @@ func TestAdminOperationsWhileBooked(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	res, err := st.Create(ctx, "Rack Server 1", "Initial desc")
+	res, err := st.Create(ctx, "Rack Server 1", "Initial desc", model.IconLaptop)
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
@@ -376,15 +379,15 @@ func TestAdminOperationsWhileBooked(t *testing.T) {
 		t.Fatalf("Book() error: %v", err)
 	}
 
-	// Update succeeds while booked and preserves all active booking fields.
+	// Update with empty icon succeeds while booked and preserves icon and active booking fields.
 	clk.Advance(30 * time.Minute)
 	updateTime := clk.Now()
-	updated, err := st.Update(ctx, res.ID, "Rack Server 1 (Renamed)", "Updated while booked")
+	updated, err := st.Update(ctx, res.ID, "Rack Server 1 (Renamed)", "Updated while booked", "")
 	if err != nil {
 		t.Fatalf("Update(while booked) unexpected error: %v", err)
 	}
-	if updated.Name != "Rack Server 1 (Renamed)" || updated.Description != "Updated while booked" {
-		t.Errorf("updated metadata = (%q, %q), want renamed & updated desc", updated.Name, updated.Description)
+	if updated.Name != "Rack Server 1 (Renamed)" || updated.Description != "Updated while booked" || updated.Icon != model.IconLaptop {
+		t.Errorf("updated metadata = (%q, %q, %q), want renamed, updated desc & preserved laptop icon", updated.Name, updated.Description, updated.Icon)
 	}
 	if updated.State != model.StateBooked || updated.Booking == nil {
 		t.Fatalf("Update(while booked) lost booking state: %+v", updated)
@@ -410,14 +413,14 @@ func TestAdminOperationsWhileBooked(t *testing.T) {
 		t.Errorf("row altered after blocked Delete: %+v", got)
 	}
 
-	// Once lease expires, Update also reflects the auto-expired available state.
+	// Once lease expires, Update also reflects the auto-expired available state and can change icon.
 	clk.Set(booked.Booking.BookedUntil)
-	afterExpiry, err := st.Update(ctx, res.ID, "Rack Server 1 Final", "Post-expiry desc")
+	afterExpiry, err := st.Update(ctx, res.ID, "Rack Server 1 Final", "Post-expiry desc", model.IconChip)
 	if err != nil {
 		t.Fatalf("Update(after expiry) error: %v", err)
 	}
-	if afterExpiry.State != model.StateAvailable || afterExpiry.Booking != nil {
-		t.Errorf("Update(after expiry) state=%q booking=%+v, want available & nil", afterExpiry.State, afterExpiry.Booking)
+	if afterExpiry.State != model.StateAvailable || afterExpiry.Booking != nil || afterExpiry.Icon != model.IconChip {
+		t.Errorf("Update(after expiry) state=%q icon=%q booking=%+v, want available, chip & nil", afterExpiry.State, afterExpiry.Icon, afterExpiry.Booking)
 	}
 }
 
@@ -432,7 +435,7 @@ func TestActiveBookingPersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(1) error: %v", err)
 	}
-	res, err := st1.Create(ctx, "Persistent GPU", "A100")
+	res, err := st1.Create(ctx, "Persistent GPU", "A100", model.IconSmartphone)
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
@@ -453,9 +456,9 @@ func TestActiveBookingPersistsAcrossReopen(t *testing.T) {
 		_ = st2.Close()
 		t.Fatalf("Get() after reopen error: %v", err)
 	}
-	if got.State != model.StateBooked || got.Booking == nil {
+	if got.State != model.StateBooked || got.Booking == nil || got.Icon != model.IconSmartphone {
 		_ = st2.Close()
-		t.Fatalf("after reopen before expiry: got %+v, want booked", got)
+		t.Fatalf("after reopen before expiry: got %+v, want booked with smartphone icon", got)
 	}
 	if got.Booking.BookedBy != "user" || got.Booking.Duration != "2h" ||
 		!got.Booking.BookedAt.Equal(t0) || !got.Booking.BookedUntil.Equal(until) {
@@ -493,7 +496,7 @@ func TestConcurrentBookSingleWinner(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	res, err := st.Create(ctx, "Contended Node", "Single winner test")
+	res, err := st.Create(ctx, "Contended Node", "Single winner test", "")
 	if err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}

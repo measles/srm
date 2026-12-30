@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sign in — Resource Manager</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     :root {
       color-scheme: light;
@@ -23,8 +24,10 @@
       margin: 0;
       min-height: 100vh;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 16px;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       background: var(--bg);
       color: var(--text);
@@ -38,8 +41,23 @@
       border-radius: 8px;
       padding: 24px;
     }
-    h1 { margin: 0 0 6px; font-size: 1.4rem; }
-    .subtitle { margin: 0 0 18px; color: var(--muted); font-size: 0.9rem; }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .site-icon {
+      width: 40px;
+      height: 40px;
+      flex-shrink: 0;
+      display: block;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    h1 { margin: 0 0 2px; font-size: 1.4rem; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 0.9rem; }
     .flash {
       padding: 10px 12px;
       border-radius: 6px;
@@ -75,12 +93,27 @@
       cursor: pointer;
     }
     button:hover { background: #0550ae; }
+    .site-footer {
+      text-align: center;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .site-footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .site-footer a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
   <main class="card">
-    <h1>Resource Manager</h1>
-    <p class="subtitle">Sign in with your account credentials</p>
+    <div class="brand">
+      <img class="site-icon" src="/static/icons/site.svg" alt="Resource Manager icon" width="40" height="40">
+      <div>
+        <h1>Resource Manager</h1>
+        <p class="subtitle">Sign in with your account credentials</p>
+      </div>
+    </div>
 
     {{if .FlashMsg}}
     <div class="flash flash-ok" role="status">{{.FlashMsg}}</div>
@@ -99,5 +132,8 @@
       <button type="submit">Sign in</button>
     </form>
   </main>
+  <footer class="site-footer">
+    &copy; 2026 <a href="https://github.com/measles/srm" target="_blank" rel="noopener noreferrer">Simple Resource Manager</a>
+  </footer>
 </body>
 </html>

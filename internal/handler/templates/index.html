@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Resource Manager</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     :root {
       color-scheme: light;
@@ -43,6 +44,20 @@
       padding-bottom: 12px;
       border-bottom: 1px solid var(--border);
     }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .site-icon {
+      width: 34px;
+      height: 34px;
+      flex-shrink: 0;
+      display: block;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
     header h1 { margin: 0; font-size: 1.5rem; }
     .meta {
       display: flex;
@@ -50,6 +65,19 @@
       gap: 10px;
       font-size: 0.9rem;
       color: var(--muted);
+    }
+    .user-identity {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .role-icon {
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
+      display: block;
+      border: 1px solid var(--border);
+      border-radius: 6px;
     }
     .badge {
       display: inline-block;
@@ -86,6 +114,77 @@
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
+    }
+    .icon-picker {
+      border: 0;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .icon-picker legend {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+      padding: 0;
+    }
+    .icon-options {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .icon-option {
+      position: relative;
+      display: inline-flex;
+      cursor: pointer;
+    }
+    .icon-option input[type="radio"] {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+      margin: 0;
+    }
+    .icon-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #ffffff;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 500;
+      user-select: none;
+    }
+    .icon-chip img {
+      display: block;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: #ffffff;
+    }
+    .icon-option:hover .icon-chip {
+      border-color: #8c959f;
+      color: var(--text);
+    }
+    .icon-option input[type="radio"]:checked + .icon-chip {
+      border-color: var(--accent);
+      background: #ddf4ff;
+      color: var(--text);
+      font-weight: 600;
+    }
+    .icon-option input[type="radio"]:focus-visible + .icon-chip {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .add-form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
     }
     input[type="text"] {
       padding: 6px 10px;
@@ -132,22 +231,50 @@
       vertical-align: top;
     }
     th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; }
+    .col-icon {
+      width: 44px;
+      padding-right: 4px;
+      vertical-align: middle;
+    }
+    .device-icon {
+      width: 32px;
+      height: 32px;
+      display: block;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
     .desc { color: var(--muted); font-size: 0.86rem; margin-top: 2px; }
     .booking-info { font-size: 0.84rem; color: var(--muted); margin-top: 4px; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     details summary { cursor: pointer; font-size: 0.86rem; color: var(--accent); }
-    details .edit-form { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    details .edit-form { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .icon-picker-compact { width: 100%; }
     .empty { color: var(--muted); margin: 0; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
+    .site-footer {
+      margin-top: 24px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>Resource Manager</h1>
+      <div class="brand">
+        <img class="site-icon" src="/static/icons/site.svg" alt="Resource Manager icon" width="34" height="34">
+        <h1>Resource Manager</h1>
+      </div>
       <div class="meta">
-        <span>Signed in as <strong>{{.Principal.Username}}</strong></span>
+        <span class="user-identity">
+          <img class="role-icon" src="/static/icons/{{if .IsAdmin}}admin.svg{{else}}user.svg{{end}}" alt="{{.Principal.Role}} icon" width="28" height="28">
+          <span>Signed in as <strong>{{.Principal.Username}}</strong></span>
+        </span>
         <span class="badge {{if .IsAdmin}}badge-admin{{else}}badge-user{{end}}">{{.Principal.Role}}</span>
         <form method="post" action="/ui/logout">
           <button type="submit">Log off</button>
@@ -165,10 +292,26 @@
     {{if .IsAdmin}}
     <section class="card">
       <h2>Add Resource</h2>
-      <form class="form-row" method="post" action="/ui/resources">
-        <input class="input-name" type="text" name="name" placeholder="Resource name" required>
-        <input class="input-desc" type="text" name="description" placeholder="Description (optional)">
-        <button class="btn-primary" type="submit">Create</button>
+      <form class="add-form" method="post" action="/ui/resources">
+        <div class="form-row">
+          <input class="input-name" type="text" name="name" placeholder="Resource name" required>
+          <input class="input-desc" type="text" name="description" placeholder="Description (optional)">
+          <button class="btn-primary" type="submit">Create</button>
+        </div>
+        <fieldset class="icon-picker">
+          <legend>Device Icon</legend>
+          <div class="icon-options">
+            {{range .IconOptions}}
+            <label class="icon-option">
+              <input type="radio" name="icon" value="{{.Value}}"{{if eq $.DefaultIcon .Value}} checked{{end}}>
+              <span class="icon-chip">
+                <img src="/static/icons/{{.File}}" alt="{{.Label}} icon" width="24" height="24">
+                <span>{{.Label}}</span>
+              </span>
+            </label>
+            {{end}}
+          </div>
+        </fieldset>
       </form>
     </section>
     {{end}}
@@ -179,6 +322,7 @@
       <table>
         <thead>
           <tr>
+            <th class="col-icon" aria-label="Icon"></th>
             <th>Resource</th>
             <th>State &amp; Lease</th>
             <th>Actions</th>
@@ -187,6 +331,9 @@
         <tbody>
           {{range .Resources}}
           <tr>
+            <td class="col-icon">
+              <img class="device-icon" src="/static/icons/{{.IconFile}}" alt="{{.IconLabel}} icon" title="{{.IconLabel}}" width="32" height="32">
+            </td>
             <td>
               <strong>{{.Resource.Name}}</strong>
               {{if .Resource.Description}}
@@ -225,6 +372,21 @@
                   <form class="edit-form" method="post" action="/ui/resources/{{.Resource.ID}}/edit">
                     <input class="input-name" type="text" name="name" value="{{.Resource.Name}}" required>
                     <input class="input-desc" type="text" name="description" value="{{.Resource.Description}}" placeholder="Description">
+                    <fieldset class="icon-picker icon-picker-compact">
+                      <legend>Device Icon</legend>
+                      <div class="icon-options">
+                        {{$currentIcon := .Resource.Icon}}
+                        {{range $.IconOptions}}
+                        <label class="icon-option">
+                          <input type="radio" name="icon" value="{{.Value}}"{{if eq $currentIcon .Value}} checked{{end}}>
+                          <span class="icon-chip">
+                            <img src="/static/icons/{{.File}}" alt="{{.Label}} icon" width="20" height="20">
+                            <span>{{.Label}}</span>
+                          </span>
+                        </label>
+                        {{end}}
+                      </div>
+                    </fieldset>
                     <button type="submit">Save</button>
                   </form>
                 </details>
@@ -242,6 +404,10 @@
       <p class="empty">No resources configured yet.{{if .IsAdmin}} Use the form above to add one.{{end}}</p>
       {{end}}
     </section>
+
+    <footer class="site-footer">
+      &copy; 2026 <a href="https://github.com/measles/srm" target="_blank" rel="noopener noreferrer">Simple Resource Manager</a>
+    </footer>
   </div>
 </body>
 </html>

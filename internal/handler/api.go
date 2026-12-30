@@ -120,7 +120,7 @@ func (h *Handler) createResource(c *gin.Context) {
 		return
 	}
 
-	resource, err := h.store.Create(c.Request.Context(), name, req.Description)
+	resource, err := h.store.Create(c.Request.Context(), name, req.Description, req.Icon)
 	if err != nil {
 		writeStoreError(c, err)
 		return
@@ -146,7 +146,7 @@ func (h *Handler) updateResource(c *gin.Context) {
 		return
 	}
 
-	resource, err := h.store.Update(c.Request.Context(), id, name, req.Description)
+	resource, err := h.store.Update(c.Request.Context(), id, name, req.Description, req.Icon)
 	if err != nil {
 		writeStoreError(c, err)
 		return

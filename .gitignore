@@ -12,3 +12,5 @@ data/
 /server
 *.test
 *.out
+
+__pycache__

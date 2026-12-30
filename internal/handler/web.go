@@ -29,6 +29,8 @@ var (
 
 type webResourceView struct {
 	Resource             model.Resource
+	IconFile             string
+	IconLabel            string
 	BookedUntilFormatted string
 	Remaining            string
 	CanRelease           bool
@@ -36,11 +38,13 @@ type webResourceView struct {
 }
 
 type webPageData struct {
-	Principal auth.Principal
-	IsAdmin   bool
-	Resources []webResourceView
-	FlashMsg  string
-	FlashErr  string
+	Principal   auth.Principal
+	IsAdmin     bool
+	Resources   []webResourceView
+	IconOptions []model.DeviceIconOption
+	DefaultIcon model.DeviceIcon
+	FlashMsg    string
+	FlashErr    string
 }
 
 type loginPageData struct {
@@ -112,7 +116,12 @@ func (h *Handler) webIndex(c *gin.Context) {
 	isAdmin := principal.Role == auth.RoleAdmin
 	views := make([]webResourceView, 0, len(resources))
 	for _, r := range resources {
-		v := webResourceView{Resource: r}
+		iconMeta := model.DeviceIconMeta(r.Icon)
+		v := webResourceView{
+			Resource:  r,
+			IconFile:  iconMeta.File,
+			IconLabel: iconMeta.Label,
+		}
 		if r.State == model.StateBooked && r.Booking != nil {
 			v.BookedUntilFormatted = r.Booking.BookedUntil.UTC().Format(time.RFC3339)
 			rem := r.Booking.BookedUntil.Sub(now)
@@ -128,11 +137,13 @@ func (h *Handler) webIndex(c *gin.Context) {
 	}
 
 	data := webPageData{
-		Principal: principal,
-		IsAdmin:   isAdmin,
-		Resources: views,
-		FlashMsg:  strings.TrimSpace(c.Query("msg")),
-		FlashErr:  strings.TrimSpace(c.Query("err")),
+		Principal:   principal,
+		IsAdmin:     isAdmin,
+		Resources:   views,
+		IconOptions: model.DeviceIconOptions(),
+		DefaultIcon: model.DefaultDeviceIcon,
+		FlashMsg:    strings.TrimSpace(c.Query("msg")),
+		FlashErr:    strings.TrimSpace(c.Query("err")),
 	}
 
 	var buf bytes.Buffer
@@ -151,7 +162,7 @@ func (h *Handler) webCreateResource(c *gin.Context) {
 		return
 	}
 
-	created, err := h.store.Create(c.Request.Context(), name, description)
+	created, err := h.store.Create(c.Request.Context(), name, description, model.DeviceIcon(c.PostForm("icon")))
 	if err != nil {
 		redirectStoreErr(c, err)
 		return
@@ -173,7 +184,7 @@ func (h *Handler) webUpdateResource(c *gin.Context) {
 		return
 	}
 
-	updated, err := h.store.Update(c.Request.Context(), id, name, description)
+	updated, err := h.store.Update(c.Request.Context(), id, name, description, model.DeviceIcon(c.PostForm("icon")))
 	if err != nil {
 		redirectStoreErr(c, err)
 		return

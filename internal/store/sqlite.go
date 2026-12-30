@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS resources (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT    NOT NULL UNIQUE,
     description      TEXT    NOT NULL DEFAULT '',
+    icon             TEXT    NOT NULL DEFAULT 'gear'
+                     CHECK (icon IN ('laptop', 'smartphone', 'chip', 'gear')),
     state            TEXT    NOT NULL DEFAULT 'available'
                      CHECK (state IN ('available', 'booked')),
     booked_by        TEXT,
@@ -119,6 +121,11 @@ func Open(dbPath string, opts ...Option) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("initialize schema: %w", err)
 	}
 
+	if err := ensureIconColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate icon column: %w", err)
+	}
+
 	s := &SQLiteStore{
 		db:  db,
 		now: func() time.Time { return time.Now().UTC() },
@@ -192,10 +199,56 @@ func expireStale(ctx context.Context, conn *sql.Conn, now time.Time) error {
 	return nil
 }
 
+func ensureIconColumn(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(resources);`)
+	if err != nil {
+		return fmt.Errorf("inspect resources columns: %w", err)
+	}
+	hasIcon := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info: %w", err)
+		}
+		if name == "icon" {
+			hasIcon = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate table_info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close table_info: %w", err)
+	}
+
+	if hasIcon {
+		return nil
+	}
+
+	_, err = db.ExecContext(
+		ctx,
+		`ALTER TABLE resources ADD COLUMN icon TEXT NOT NULL DEFAULT 'gear'
+		 CHECK (icon IN ('laptop', 'smartphone', 'chip', 'gear'))`,
+	)
+	if err != nil {
+		return fmt.Errorf("add icon column: %w", err)
+	}
+	return nil
+}
+
 func getByID(ctx context.Context, conn *sql.Conn, id int64) (model.Resource, error) {
 	row := conn.QueryRowContext(
 		ctx,
-		`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
+		`SELECT id, name, description, icon, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
 		 FROM resources
 		 WHERE id = ?`,
 		id,
@@ -222,11 +275,21 @@ func resourceExists(ctx context.Context, conn *sql.Conn, id int64) (bool, error)
 	return true, nil
 }
 
-// Create inserts a new available resource with the given trimmed name and description.
-func (s *SQLiteStore) Create(ctx context.Context, name, description string) (model.Resource, error) {
+// Create inserts a new available resource with the given trimmed name, description, and device icon.
+// An empty icon defaults to model.DefaultDeviceIcon ("gear").
+func (s *SQLiteStore) Create(ctx context.Context, name, description string, icon model.DeviceIcon) (model.Resource, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.Resource{}, fmt.Errorf("%w: resource name must not be empty", ErrInvalidInput)
+	}
+
+	resolvedIcon := model.DefaultDeviceIcon
+	if rawIcon := strings.TrimSpace(string(icon)); rawIcon != "" {
+		parsed, ok := model.ParseDeviceIcon(rawIcon)
+		if !ok {
+			return model.Resource{}, fmt.Errorf("%w: unsupported device icon %q (must be one of laptop, smartphone, chip, gear)", ErrInvalidInput, rawIcon)
+		}
+		resolvedIcon = parsed
 	}
 
 	now := s.Now()
@@ -234,9 +297,9 @@ func (s *SQLiteStore) Create(ctx context.Context, name, description string) (mod
 
 	res, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO resources (name, description, state, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		name, description, string(model.StateAvailable), nowStr, nowStr,
+		`INSERT INTO resources (name, description, icon, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		name, description, string(resolvedIcon), string(model.StateAvailable), nowStr, nowStr,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -254,6 +317,7 @@ func (s *SQLiteStore) Create(ctx context.Context, name, description string) (mod
 		ID:          id,
 		Name:        name,
 		Description: description,
+		Icon:        resolvedIcon,
 		State:       model.StateAvailable,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -270,7 +334,7 @@ func (s *SQLiteStore) List(ctx context.Context) ([]model.Resource, error) {
 
 		rows, err := conn.QueryContext(
 			ctx,
-			`SELECT id, name, description, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
+			`SELECT id, name, description, icon, state, booked_by, booking_duration, booked_at, booked_until, created_at, updated_at
 			 FROM resources
 			 ORDER BY id ASC`,
 		)
@@ -318,11 +382,25 @@ func (s *SQLiteStore) Get(ctx context.Context, id int64) (model.Resource, error)
 	return resource, nil
 }
 
-// Update updates a resource's name and description while preserving any active booking state.
-func (s *SQLiteStore) Update(ctx context.Context, id int64, name, description string) (model.Resource, error) {
+// Update updates a resource's name, description, and (when non-empty) device icon
+// while preserving any active booking state. An empty icon preserves the existing icon.
+func (s *SQLiteStore) Update(ctx context.Context, id int64, name, description string, icon model.DeviceIcon) (model.Resource, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.Resource{}, fmt.Errorf("%w: resource name must not be empty", ErrInvalidInput)
+	}
+
+	var (
+		updateIcon   bool
+		resolvedIcon model.DeviceIcon
+	)
+	if rawIcon := strings.TrimSpace(string(icon)); rawIcon != "" {
+		parsed, ok := model.ParseDeviceIcon(rawIcon)
+		if !ok {
+			return model.Resource{}, fmt.Errorf("%w: unsupported device icon %q (must be one of laptop, smartphone, chip, gear)", ErrInvalidInput, rawIcon)
+		}
+		updateIcon = true
+		resolvedIcon = parsed
 	}
 
 	var updated model.Resource
@@ -332,11 +410,23 @@ func (s *SQLiteStore) Update(ctx context.Context, id int64, name, description st
 			return err
 		}
 
-		res, err := conn.ExecContext(
-			ctx,
-			`UPDATE resources SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
-			name, description, formatTime(now), id,
+		var (
+			res sql.Result
+			err error
 		)
+		if updateIcon {
+			res, err = conn.ExecContext(
+				ctx,
+				`UPDATE resources SET name = ?, description = ?, icon = ?, updated_at = ? WHERE id = ?`,
+				name, description, string(resolvedIcon), formatTime(now), id,
+			)
+		} else {
+			res, err = conn.ExecContext(
+				ctx,
+				`UPDATE resources SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
+				name, description, formatTime(now), id,
+			)
+		}
 		if err != nil {
 			if isUniqueConstraintErr(err) {
 				return fmt.Errorf("%w: %s", ErrConflict, name)
@@ -532,6 +622,7 @@ type rowScanner interface {
 func scanResource(scanner rowScanner) (model.Resource, error) {
 	var (
 		r               model.Resource
+		iconStr         string
 		stateStr        string
 		bookedBy        sql.NullString
 		bookingDuration sql.NullString
@@ -545,6 +636,7 @@ func scanResource(scanner rowScanner) (model.Resource, error) {
 		&r.ID,
 		&r.Name,
 		&r.Description,
+		&iconStr,
 		&stateStr,
 		&bookedBy,
 		&bookingDuration,
@@ -557,6 +649,11 @@ func scanResource(scanner rowScanner) (model.Resource, error) {
 		return model.Resource{}, err
 	}
 
+	if parsedIcon, ok := model.ParseDeviceIcon(iconStr); ok {
+		r.Icon = parsedIcon
+	} else {
+		r.Icon = model.DefaultDeviceIcon
+	}
 	r.State = model.State(stateStr)
 
 	createdAt, err := parseTime(createdAtStr)
