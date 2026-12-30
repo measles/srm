@@ -1,0 +1,10 @@
+listen_addr = ":8080"
+db_path = "./data/resources.db"
+
+[auth.admin]
+username = "admin"
+password = "change-me-admin"
+
+[auth.user]
+username = "user"
+password = "change-me-user"

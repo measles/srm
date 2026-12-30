@@ -1,0 +1,14 @@
+# Local runtime configuration & secrets
+config.toml
+
+# Local SQLite databases and WAL/SHM sidecar files
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Compiled binaries and test artifacts
+/resource-manager
+/server
+*.test
+*.out
